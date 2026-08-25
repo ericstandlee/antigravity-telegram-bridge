@@ -50,6 +50,7 @@ htmlcov/
 .bridge.pid
 *.pid
 *.log
+.approvals.json
 VERIFICATION_PROOF.txt
 
 # Scratch and Temporary directories

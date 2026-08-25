@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.5.0] - 2026-08-25
+
+### Added
+- **AutoPilot Policy-as-Code Engine (`src/policy_engine.py`)**:
+  - Declarative policy rules via `policies.json` or `policies.yaml` for autonomous auto-approval of safe, routine operations (e.g. `git status`, test runners, read-only diagnostic commands).
+  - **Anti-Chaining Shell Sentinel**: Automatically catches compound operators (`;`, `&&`, `||`, `|`, `$()`, subshells) to prevent command injection from bypassing manual authorization.
+  - Interactive Telegram policy management via `/policies` and `/autopilot`.
+- **Pre-Execution Git Snapshot & Rollback Sentinel (`src/rollback_manager.py`)**:
+  - Zero-footprint pre-execution git stash snapshots created before applying file modifications or executing high-risk commands.
+  - 1-tap mobile `/rollback` and `/undo` command in Telegram to instantly revert workspace changes.
+- **Live IDE Screen Capture (`/screen` / `/screenshot`)**:
+  - Direct headless viewport screenshot capture via Chrome DevTools Protocol (`Page.captureScreenshot`) sent immediately to Telegram as high-resolution photo messages.
+- **Bi-Directional Voice Note Steering**:
+  - Seamless speech recognition handler allowing developers to send voice notes on mobile Telegram to steer running Antigravity IDE agents.
+- **Shannon Entropy Secret Detection (`src/security.py`)**:
+  - Dynamic high-entropy token and credential sanitizer detecting raw keys, base64 blobs, and bearer tokens across tool parameters.
+- **Headless & Containerized Deployments**:
+  - Added production `Dockerfile` and `docker-compose.yml` for isolated server and remote headless machine deployments.
+- **Windows Zero-Window Service Daemon Management**:
+  - Added `start_bridge_bg.vbs`, `stop_bridge.bat`, `register_startup.bat`, and `unregister_startup.bat` for background execution without console popups.
+
+### Changed
+- Refactored `AntigravityTelegramBot` to integrate `PolicyEngine` and `RollbackManager` into the core approval lifecycle.
+- Expanded automated test suite to 101 comprehensive unit and integration tests across all security, CDP, and bot components.
+
+---
+
 ## [3.1.0] - 2026-08-16
 
 ### Added

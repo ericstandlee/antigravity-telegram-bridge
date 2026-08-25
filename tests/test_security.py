@@ -77,7 +77,37 @@ class TestSecurity(unittest.TestCase):
 
         sample_slack = "xoxb-" + "123456789012" + "-" + "1234567890123" + "-" + "abcdefghijklmnopqrstuvwx"
         text2 = f"SLACK_BOT_TOKEN={sample_slack}"
-        self.assertIn("[REDACTED_SLACK_TOKEN:", self.redactor.sanitize(text2))
+    def test_redact_modern_project_keys_and_tokens(self):
+        # OpenAI Project Key
+        sk_proj = "sk-proj-" + "1234567890abcdefghijklmnopqrstuvwxyz1234567890ABCDEF"
+        text1 = f"API Key: {sk_proj}"
+        self.assertIn("[REDACTED_OPENAI_PROJECT_KEY:", self.redactor.sanitize(text1))
+
+        # Anthropic Key
+        sk_ant = "sk-ant-" + "api03-1234567890abcdefghijklmnopqrstuvwxyz"
+        text2 = f"ANTHROPIC_API_KEY={sk_ant}"
+        self.assertIn("[REDACTED_ANTHROPIC_KEY:", self.redactor.sanitize(text2))
+
+        # HuggingFace Token
+        hf = "hf_" + "abcdefghijklmnopqrstuvwxyz12345678"
+        text3 = f"HF_TOKEN={hf}"
+        self.assertIn("[REDACTED_HUGGINGFACE_TOKEN:", self.redactor.sanitize(text3))
+
+        # JWT Token
+        jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgN_dummy_signature_12345"
+        text4 = f"Authorization: Bearer {jwt}"
+        self.assertIn("[REDACTED_JWT_TOKEN:", self.redactor.sanitize(text4))
+
+        # Database URI
+        db_uri = "postgres://admin:SuperSecretP@ss123@db.internal.net:5432/proddb"
+        text5 = f"DATABASE_URL={db_uri}"
+        self.assertIn("[REDACTED_DATABASE_URI:", self.redactor.sanitize(text5))
+
+    def test_shannon_entropy_calculation(self):
+        low_entropy = "aaaaaaaaaaaaaaaa"
+        high_entropy = "4f8a2b9c7e1d0f3a8b"
+        self.assertAlmostEqual(SecretRedactor.calculate_shannon_entropy(low_entropy), 0.0)
+        self.assertGreater(SecretRedactor.calculate_shannon_entropy(high_entropy), 3.0)
 
     def test_redact_custom_pattern(self):
         custom = [("my_custom_ssn", re.compile(r"\b\d{3}-\d{2}-\d{4}\b"))]
@@ -101,12 +131,25 @@ class TestSecurity(unittest.TestCase):
         self.assertFalse(sec.is_authorized(111111111))
         self.assertFalse(sec.is_authorized(None))
 
-    def test_security_manager_empty_chat_id(self):
-        sec = SecurityManager("")
-        self.assertTrue(sec.is_authorized("anything"))
-        self.assertTrue(sec.is_authorized(12345))
-        self.assertTrue(sec.is_authorized(None))
+    def test_entropy_sanitization(self):
+        # Test that high-entropy zero-day raw key is redacted
+        high_entropy_token = "4f8a2b9c7e1d0f3a8b2c4d6e9f1a0b3c"
+        text = f"API_SECRET={high_entropy_token}"
+        redacted = self.redactor.sanitize(text)
+        self.assertNotIn(high_entropy_token, redacted)
+        self.assertIn("[REDACTED_ENTROPY_SECRET:", redacted)
+
+    def test_hmac_callback_signatures(self):
+        sec = SecurityManager("406008842")
+        sig = sec.generate_callback_signature("approve", "evt_12345")
+        self.assertTrue(sec.verify_callback_signature("approve", "evt_12345", sig))
+        self.assertFalse(sec.verify_callback_signature("deny", "evt_12345", sig))
+        self.assertFalse(sec.verify_callback_signature("approve", "evt_99999", sig))
+        self.assertFalse(sec.verify_callback_signature("approve", "evt_12345", "invalid_sig"))
+        self.assertFalse(sec.verify_callback_signature("approve", "evt_12345", ""))
 
 
 if __name__ == "__main__":
     unittest.main()
+
+

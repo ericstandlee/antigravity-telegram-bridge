@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "antigravity-telegram-bridge"
-version = "3.1.0"
-description = "Production-grade Telegram remote approval bridge & telemetry hub for Google Antigravity IDE agentic workflows."
+version = "3.5.0"
+description = "Production-grade Telegram remote approval bridge, AutoPilot governance, & telemetry hub for Google Antigravity IDE agentic workflows."
 readme = "README.md"
 authors = [
     { name = "Antigravity Bridge Contributors" }
@@ -19,6 +19,8 @@ keywords = [
     "cdp",
     "devtools-protocol",
     "telemetry",
+    "autopilot-policy",
+    "git-rollback",
     "ai-agents"
 ]
 classifiers = [
@@ -33,7 +35,8 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Topic :: Software Development :: User Interfaces",
     "Topic :: Communications :: Chat",
-    "Topic :: Scientific/Engineering :: Artificial Intelligence"
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Security"
 ]
 requires-python = ">=3.10"
 dependencies = [
@@ -49,7 +52,14 @@ dev = [
     "pytest-asyncio>=0.20.0",
     "pytest-cov>=4.0.0",
     "ruff>=0.1.0",
-    "black>=23.0.0"
+    "black>=23.0.0",
+    "build>=1.0.0"
+]
+yaml = [
+    "pyyaml>=6.0"
+]
+all = [
+    "pyyaml>=6.0"
 ]
 
 [project.scripts]

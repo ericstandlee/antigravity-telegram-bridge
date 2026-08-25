@@ -1,0 +1,33 @@
+{
+  "version": "1.0",
+  "enabled": true,
+  "rules": [
+    {
+      "name": "Safe Repository Status",
+      "patterns": [
+        "^git (?:status|branch|log|diff|show)\\b"
+      ],
+      "action": "AUTO_ALLOW",
+      "notify": true
+    },
+    {
+      "name": "Standard Test Suites",
+      "patterns": [
+        "^pytest\\b",
+        "^npm test\\b",
+        "^cargo test\\b",
+        "^go test\\b"
+      ],
+      "action": "AUTO_ALLOW",
+      "notify": true
+    },
+    {
+      "name": "Read-Only Diagnostics",
+      "patterns": [
+        "^(?:dir|ls|pwd|echo)\\b"
+      ],
+      "action": "AUTO_ALLOW",
+      "notify": false
+    }
+  ]
+}

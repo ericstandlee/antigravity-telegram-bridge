@@ -14,9 +14,21 @@ import logging
 import subprocess
 from dotenv import load_dotenv
 
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
 if sys.platform == "win32":
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    if sys.stdout is not None:
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+    if sys.stderr is not None:
+        try:
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
 
 from src.security import SecretRedactor, SecurityManager
 from src.approval_manager import ApprovalManager
@@ -26,12 +38,18 @@ from src.cdp_client import AntigravityCDPClient
 from src.telegram_bot import AntigravityTelegramBot
 
 # Load environment configuration
-load_dotenv()
+load_dotenv(os.path.join(BASE_DIR, ".env"))
 
-# Configure logging
+# Configure logging (both file and console if available)
+LOG_FILE = os.path.join(BASE_DIR, "bridge.log")
+log_handlers = [logging.FileHandler(LOG_FILE, encoding="utf-8")]
+if sys.stdout is not None:
+    log_handlers.append(logging.StreamHandler(sys.stdout))
+
 logging.basicConfig(
     format="%(asctime)s - [%(levelname)s] - %(name)s - %(message)s",
     level=logging.INFO,
+    handlers=log_handlers,
 )
 logger = logging.getLogger("AntigravityTelegramBridge")
 
@@ -42,25 +60,51 @@ CDP_PORT_RAW = os.getenv("CDP_PORT", "auto").strip().lower()
 CDP_PORT = 9333 if (CDP_PORT_RAW == "auto" or not CDP_PORT_RAW.isdigit()) else int(CDP_PORT_RAW)
 
 
-PID_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".bridge.pid")
+PID_FILE = os.path.join(BASE_DIR, ".bridge.pid")
+
+
+def is_python_process(pid: int) -> bool:
+    """Safely verify that a PID belongs to a Python process before termination without opening a console window."""
+    try:
+        if sys.platform == "win32":
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            res = subprocess.check_output(
+                ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+                creationflags=creationflags,
+            ).strip().lower()
+            return "python" in res
+        else:
+            with open(f"/proc/{pid}/cmdline", "r") as f:
+                return "python" in f.read().lower()
+    except Exception:
+        return False
 
 
 def acquire_instance_lock():
-    """Ensure only one bridge instance runs by tracking PID in a lockfile."""
+    """Ensure only one bridge instance runs by tracking PID in a lockfile with signature verification."""
     current_pid = os.getpid()
     if os.path.exists(PID_FILE):
         try:
             with open(PID_FILE, "r") as f:
                 old_pid = int(f.read().strip())
-            if old_pid != current_pid:
-                # Terminate old instance if still alive
+            if old_pid != current_pid and is_python_process(old_pid):
+                # Terminate verified old Python bridge instance if still alive
                 try:
                     if sys.platform == "win32":
-                        subprocess.run(["taskkill", "/F", "/PID", str(old_pid)], capture_output=True)
+                        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                        subprocess.run(
+                            ["taskkill", "/F", "/PID", str(old_pid)],
+                            capture_output=True,
+                            timeout=5.0,
+                            creationflags=creationflags,
+                        )
                     else:
                         import signal
                         os.kill(old_pid, signal.SIGTERM)
-                    logger.info(f"Terminated previous bridge process (PID {old_pid})")
+                    logger.info(f"Safely terminated previous verified bridge process (PID {old_pid})")
                 except Exception:
                     pass
         except Exception:
@@ -70,6 +114,8 @@ def acquire_instance_lock():
             f.write(str(current_pid))
     except Exception as e:
         logger.warning(f"Could not write PID lockfile: {e}")
+
+
 
 
 def release_instance_lock():
@@ -87,8 +133,9 @@ async def main():
 
     if not TELEGRAM_BOT_TOKEN or TELEGRAM_BOT_TOKEN == "your_telegram_bot_token_here":
         logger.error("❌ TELEGRAM_BOT_TOKEN is missing or set to placeholder!")
-        print("\n[ERROR] TELEGRAM_BOT_TOKEN is not configured.")
-        print("Please edit your .env file with TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID.")
+        if sys.stdout is not None:
+            print("\n[ERROR] TELEGRAM_BOT_TOKEN is not configured.")
+            print("Please edit your .env file with TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID.")
         sys.exit(1)
 
     # Initialize Security Engine & Risk Engine

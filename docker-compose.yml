@@ -1,0 +1,17 @@
+version: '3.8'
+
+services:
+  antigravity-bridge:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: antigravity-telegram-bridge
+    restart: unless-stopped
+    network_mode: host
+    env_file:
+      - .env
+    volumes:
+      - ./policies.json:/app/policies.json:ro
+      - ./.approvals.json:/app/.approvals.json
+    environment:
+      - PYTHONUNBUFFERED=1

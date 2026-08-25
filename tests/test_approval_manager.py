@@ -1,11 +1,21 @@
+import os
 import time
+import tempfile
 import unittest
 from src.approval_manager import ApprovalManager, ApprovalStatus, PendingApproval
 
 
 class TestApprovalManager(unittest.TestCase):
     def setUp(self):
-        self.mgr = ApprovalManager(default_ttl_seconds=2)
+        self.temp_file = os.path.join(tempfile.gettempdir(), f"test_approvals_{time.time()}.json")
+        self.mgr = ApprovalManager(default_ttl_seconds=2, state_file=self.temp_file)
+
+    def tearDown(self):
+        if os.path.exists(self.temp_file):
+            try:
+                os.remove(self.temp_file)
+            except Exception:
+                pass
 
     def test_create_and_resolve_approval(self):
         msg = {"id": 42, "method": "Antigravity.requestApproval"}
@@ -23,6 +33,31 @@ class TestApprovalManager(unittest.TestCase):
         self.assertEqual(resolved.status, ApprovalStatus.APPROVED)
         self.assertEqual(self.mgr.active_pending_count(), 0)
         self.assertFalse(resolved.is_expired)
+
+    def test_infinite_ttl_never_expires(self):
+        # When ttl is 0, approval should be infinite and never expire
+        msg = {"id": 202}
+        details = {"event_type": "Infinite TTL Test"}
+        infinite_mgr = ApprovalManager(default_ttl_seconds=0, state_file=self.temp_file)
+        approval = infinite_mgr.create_approval(msg, details)
+
+        self.assertFalse(approval.is_expired)
+        self.assertEqual(approval.remaining_ttl, 999999)
+        self.assertEqual(infinite_mgr.active_pending_count(), 1)
+
+    def test_approval_persistence_across_instances(self):
+        msg = {"id": 303}
+        details = {"event_type": "Persisted Test", "action": "allow_edit"}
+        app1 = self.mgr.create_approval(msg, details, ttl_seconds=0)
+
+        # Create a second manager instance reading the same state file
+        mgr2 = ApprovalManager(default_ttl_seconds=0, state_file=self.temp_file)
+        app2 = mgr2.get_approval(app1.event_id)
+
+        self.assertIsNotNone(app2)
+        self.assertEqual(app2.event_id, app1.event_id)
+        self.assertEqual(app2.details.get("action"), "allow_edit")
+        self.assertEqual(app2.status, ApprovalStatus.PENDING)
 
     def test_approval_ttl_expiration(self):
         msg = {"id": 101}
@@ -98,3 +133,4 @@ class TestApprovalManager(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

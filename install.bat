@@ -62,8 +62,11 @@ if not exist ".env" (
 echo.
 echo ========================================================
 echo ✅ Installation Complete!
-echo You can now launch the bridge anytime by running:
-echo   run_bridge.bat
+echo You can launch or manage the bridge anytime using:
+echo   - run_bridge.bat         (Foreground with console output)
+echo   - start_bridge_bg.vbs    (Silent background service)
+echo   - stop_bridge.bat        (Stop background service)
+echo   - register_startup.bat   (Auto-start on Windows boot)
 echo ========================================================
 echo.
 pause

@@ -164,6 +164,7 @@ class AntigravityCDPClient:
         self.telemetry_streamer = telemetry_streamer
         self.connections: Dict[str, TargetConnection] = {}
         self.cmd_counter = 1
+        self._pending_requests: Dict[int, asyncio.Future] = {}
         self.event_callbacks: List[Callable[[Dict[str, Any], Dict[str, Any]], Awaitable[None]]] = []
         self._running = False
 
@@ -821,6 +822,56 @@ class AntigravityCDPClient:
         await ws.send(json.dumps(payload))
         return msg_id
 
+    async def _send_command_ws_with_response(self, ws: websockets.WebSocketClientProtocol, method: str, params: Optional[Dict[str, Any]] = None, timeout: float = 6.0) -> Optional[Dict[str, Any]]:
+        """Send a CDP command and asynchronously await its result payload."""
+        msg_id = self.cmd_counter
+        self.cmd_counter += 1
+        payload = {"id": msg_id, "method": method}
+        if params:
+            payload["params"] = params
+
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        self._pending_requests[msg_id] = fut
+
+        try:
+            await ws.send(json.dumps(payload))
+            return await asyncio.wait_for(fut, timeout=timeout)
+        except Exception as e:
+            logger.warning(f"CDP command '{method}' timed out or failed: {e}")
+            return None
+        finally:
+            self._pending_requests.pop(msg_id, None)
+
+    async def capture_screenshot(self, target_filter: Optional[str] = None) -> Optional[tuple[bytes, str]]:
+        """Capture high-resolution PNG viewport screenshot from matching Antigravity IDE instance."""
+        import base64
+        filter_str = (target_filter or "").strip().lower()
+
+        for conn in list(self.connections.values()):
+            if conn.ws and conn.connected:
+                if filter_str and filter_str != "all":
+                    p_name = (conn.project_name or "").lower()
+                    t_name = (conn.title or "").lower()
+                    port_str = str(conn.port)
+                    if filter_str not in p_name and filter_str not in t_name and filter_str != port_str:
+                        continue
+
+                try:
+                    resp = await self._send_command_ws_with_response(
+                        conn.ws, "Page.captureScreenshot", {"format": "png", "quality": 90}, timeout=5.0
+                    )
+                    if resp and "result" in resp:
+                        b64_data = resp["result"].get("data")
+                        if b64_data:
+                            png_bytes = base64.b64decode(b64_data)
+                            title = conn.project_name or conn.title or f"Workspace (Port {conn.port})"
+                            logger.info(f"Captured screenshot for '{title}' ({len(png_bytes)} bytes)")
+                            return png_bytes, title
+                except Exception as e:
+                    logger.error(f"Error capturing screenshot for '{conn.title}': {e}")
+        return None
+
     async def send_command_all(self, method: str, params: Optional[Dict[str, Any]] = None, target_filter: Optional[str] = None) -> int:
         """Send command to matching or all connected IDE instances, returning count of dispatched instances."""
         dispatched_count = 0
@@ -926,6 +977,13 @@ class AntigravityCDPClient:
             msg = json.loads(raw_msg)
         except Exception:
             return
+
+        # Fulfill pending synchronous response futures
+        msg_id = msg.get("id")
+        if msg_id is not None and msg_id in self._pending_requests:
+            fut = self._pending_requests.get(msg_id)
+            if fut and not fut.done():
+                fut.set_result(msg)
 
         method = msg.get("method", "")
         params = msg.get("params", {})

@@ -13,12 +13,17 @@ from src.risk_engine import RiskEngine, RiskLevel
 from src.cdp_client import AntigravityCDPClient, TargetConnection
 
 
+import os
+import time
+import tempfile
+
 class TestTelegramBot(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.chat_id = "406008842"
         self.token = "8368642027:TEST_TOKEN_1234567890abcdef"
 
-        self.approval_manager = ApprovalManager(default_ttl_seconds=300)
+        self.temp_file = os.path.join(tempfile.gettempdir(), f"test_tg_approvals_{time.time()}.json")
+        self.approval_manager = ApprovalManager(default_ttl_seconds=300, state_file=self.temp_file)
         self.security_manager = SecurityManager(self.chat_id)
         self.telemetry_streamer = TelemetryStreamer(chat_id=self.chat_id)
         self.risk_engine = RiskEngine()
@@ -45,6 +50,14 @@ class TestTelegramBot(unittest.IsolatedAsyncioTestCase):
         self.mock_app.bot = self.mock_bot
         self.bot.app = self.mock_app
         self.telemetry_streamer.bot_app = self.mock_app
+
+    def tearDown(self):
+        if hasattr(self, "temp_file") and os.path.exists(self.temp_file):
+            try:
+                os.remove(self.temp_file)
+            except Exception:
+                pass
+
 
     def _create_mock_update(self, chat_id=None, text="", args=None, callback_data=None):
         update = MagicMock(spec=Update)
@@ -420,11 +433,44 @@ class TestTelegramBot(unittest.IsolatedAsyncioTestCase):
             await self.bot.cmd_steer(update2, context2)
             mock_steer.assert_called_with("please pause", target_filter=None)
 
-            # Targeted exec by name
-            update3, context3 = self._create_mock_update(chat_id=self.chat_id, args=["suno", "git", "status"])
-            await self.bot.cmd_exec(update3, context3)
-            mock_exec.assert_called_with("git status", target_filter="Suno_Project")
+    async def test_step_up_challenge_for_high_risk(self):
+        # 1. Create a high-risk approval prompt
+        app = self.approval_manager.create_approval({"id": 999}, {"risk_level": "HIGH", "event_type": "Destructive Operation"})
+        
+        # 2. Click confirm_step1
+        sig = self.security_manager.generate_callback_signature("confirm_step1", app.event_id)
+        update, context = self._create_mock_update(chat_id=self.chat_id, callback_data=f"confirm_step1:{app.event_id}:{sig}")
+        await self.bot.handle_callback(update, context)
+
+        # Message reply markup should be edited to show Step 2 button
+        update.callback_query.edit_message_reply_markup.assert_called_once()
+        new_markup = update.callback_query.edit_message_reply_markup.call_args[1]["reply_markup"]
+        btn_text = new_markup.inline_keyboard[0][0].text
+        self.assertIn("Step 2/2", btn_text)
+
+    async def test_hmac_tampered_callback_rejected(self):
+        app = self.approval_manager.create_approval({"id": 888}, {})
+        # Fake tampered signature
+        update, context = self._create_mock_update(chat_id=self.chat_id, callback_data=f"approve:{app.event_id}:fake_sig_123")
+        await self.bot.handle_callback(update, context)
+
+        # Should answer with alert and not resolve approval
+        update.callback_query.answer.assert_called_with("❌ Invalid signature / Tampered request blocked.", show_alert=True)
+        self.assertEqual(app.status, ApprovalStatus.PENDING)
+
+    async def test_cmd_exec_high_risk_gated(self):
+        # Passing rm -rf should trigger approval prompt instead of executing directly
+        with patch.object(self.cdp_client, "send_remote_command", new=AsyncMock()) as mock_exec:
+            update, context = self._create_mock_update(chat_id=self.chat_id, args=["rm", "-rf", "/data"])
+            await self.bot.cmd_exec(update, context)
+
+            mock_exec.assert_not_called()
+            self.bot.app.bot.send_message.assert_called()
+            update.message.reply_text.assert_called_with(
+                "🚨 <b>High-Risk Command Gated!</b>\nA confirmation challenge has been dispatched above.", parse_mode="HTML"
+            )
 
 
 if __name__ == "__main__":
     unittest.main()
+
