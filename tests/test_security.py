@@ -140,7 +140,7 @@ class TestSecurity(unittest.TestCase):
         self.assertIn("[REDACTED_ENTROPY_SECRET:", redacted)
 
     def test_hmac_callback_signatures(self):
-        sec = SecurityManager("406008842")
+        sec = SecurityManager("123456789")
         sig = sec.generate_callback_signature("approve", "evt_12345")
         self.assertTrue(sec.verify_callback_signature("approve", "evt_12345", sig))
         self.assertFalse(sec.verify_callback_signature("deny", "evt_12345", sig))

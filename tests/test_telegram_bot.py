@@ -19,8 +19,8 @@ import tempfile
 
 class TestTelegramBot(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.chat_id = "406008842"
-        self.token = "8368642027:TEST_TOKEN_1234567890abcdef"
+        self.chat_id = "123456789"
+        self.token = "1234567890:TEST_TOKEN_1234567890abcdef"
 
         self.temp_file = os.path.join(tempfile.gettempdir(), f"test_tg_approvals_{time.time()}.json")
         self.approval_manager = ApprovalManager(default_ttl_seconds=300, state_file=self.temp_file)
