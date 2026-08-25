@@ -132,6 +132,14 @@ sequenceDiagram
         Bot->>CDP: Dispatch Synthetic DOM Click to Target Project
         CDP->>IDE: Click Button (ID stamped)
         IDE-->>CDP: Confirmation Executed
-        Bot->>User: Update Card: "✅ Approved by Eric"
+        Bot->>User: Update Card: "✅ Approved by Operator"
     end
 ```
+
+---
+
+## 4. Security Boundary & Limitation of Liability
+
+- **Experimental Automation Notice**: The integration between Telegram Bot APIs and Chrome DevTools Protocol represents an advanced remote telemetry and approval pipeline. 
+- **No Warranty or Guarantees of Security**: All components, sentinels, and redaction filters are provided **"AS IS"** without warranty of any kind. No promise of absolute security or unbreachable protection is made.
+- **Operator Due Diligence**: Operators maintain sole responsibility for verifying all commands, file modifications, and agent operations before granting approval. The authors and maintainers assume zero legal liability for any damages, unauthorized execution, or data exposure resulting from the use of this architecture.

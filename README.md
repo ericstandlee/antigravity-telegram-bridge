@@ -220,6 +220,17 @@ pytest -v --cov=src
 
 ---
 
+## ⚠️ Legal Disclaimer & Limitation of Liability
+
+**IMPORTANT NOTICE — PLEASE READ CAREFULLY BEFORE USE:**
+
+1. **"AS IS" Software**: This software, documentation, and associated scripts are provided on an **"AS IS"** and **"AS AVAILABLE"** basis without warranties of any kind, whether express, implied, statutory, or otherwise, including but not limited to the implied warranties of merchantability, fitness for a particular purpose, title, non-infringement, or course of performance.
+2. **No Promises or Guarantees of Security**: While this project incorporates heuristic secret redaction, risk classification, and HMAC validation mechanisms, **NO PROMISE, REPRESENTATION, OR GUARANTEE OF ABSOLUTE OR COMPREHENSIVE SECURITY IS MADE**. You are solely responsible for independently auditing and securing your environment, bot tokens, chat identifiers, network topology, firewall boundaries, and agent tool execution permissions.
+3. **Zero Legal Liability**: In no event shall the authors, contributors, copyright holders, or maintainers be liable for any direct, indirect, incidental, special, exemplary, punitive, or consequential damages (including, but not limited to, unauthorized command execution, data loss, loss of profits, machine or network compromise, business interruption, or system outages) arising in any way out of the use, execution, modification, or distribution of this software, even if advised of the possibility of such damage.
+4. **Third-Party Trademarks**: This project is an independent open-source tool and is **NOT** affiliated with, endorsed by, sponsored by, or officially associated with Google LLC, Telegram Messenger Inc., or any of their respective subsidiaries or affiliates. Use of third-party platforms is subject to their respective Terms of Service and Privacy Policies.
+
+---
+
 ## 📄 License & Contributing
 
 - **License**: MIT License - see [`LICENSE`](LICENSE).

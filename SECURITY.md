@@ -43,10 +43,18 @@ If you discover a security vulnerability in this project, please follow these st
 
 ---
 
+## ⚠️ Security Disclaimer & Use At Your Own Risk
+
+- **No Absolute Security Warranty**: The heuristic secret redaction engine, Shannon entropy calculations, anti-chaining sentinels, HMAC validation, and risk scoring systems provided in this repository are defense-in-depth utility tools. They do **NOT** constitute an impenetrable security boundary or guarantee against sophisticated prompt injection, novel credential formats, zero-day vulnerabilities, or malicious command execution.
+- **Developer Responsibility**: Users and operators are solely responsible for securing their Telegram bot credentials, keeping their `TELEGRAM_CHAT_ID` confidential, maintaining local network/firewall boundaries, and carefully inspecting agent actions prior to granting execution approval.
+- **Zero Liability & No Promises**: The authors, contributors, and maintainers make **NO PROMISES, REPRESENTATIONS, OR WARRANTIES OF SECURITY** and disclaim all liability for any security incidents, credential exposures, data loss, machine compromises, or unintended operations resulting from the use of this software.
+
+---
+
 ## 📦 Supported Versions
 
 | Version | Supported |
 | :--- | :--- |
-| `3.1.x` | ✅ Yes |
-| `3.0.x` | ⚠️ Security fixes only |
-| `< 3.0` | ❌ Unsupported |
+| `3.5.x` | ✅ Yes (Current Release) |
+| `3.1.x` | ⚠️ Critical fixes only |
+| `< 3.1` | ❌ Unsupported |
