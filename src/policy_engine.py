@@ -12,11 +12,19 @@ import json
 import logging
 from typing import Dict, Any, List, Optional, Tuple
 
+from src.risk_engine import RiskEngine, RiskLevel
+
 logger = logging.getLogger("AntigravityBridge.PolicyEngine")
 
 DEFAULT_POLICY_JSON = {
-    "version": "1.0",
+    "version": "1.1",
     "enabled": True,
+    "global_auto_allow": {
+        "enabled": False,
+        "mode": "guarded",
+        "notify_on_auto_allow": True,
+        "auto_select_always_allow": True,
+    },
     "rules": [
         {
             "name": "Safe Repository Status",
@@ -53,7 +61,7 @@ COMPOUND_SHELL_OPERATORS = (";", "&&", "||", "|", "&", "`", "$(", "\n", "\r")
 
 
 class PolicyEngine:
-    """Evaluates pending actions against user-defined autonomous policies."""
+    """Evaluates pending actions against user-defined autonomous policies and Global Auto-Allow switch."""
 
     def __init__(self, policy_path: Optional[str] = None):
         base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -62,6 +70,13 @@ class PolicyEngine:
         self.custom_path = policy_path
         self.enabled: bool = True
         self.rules: List[Dict[str, Any]] = []
+        self.risk_engine = RiskEngine()
+        self.global_auto_allow: Dict[str, Any] = {
+            "enabled": False,
+            "mode": "guarded",
+            "notify_on_auto_allow": True,
+            "auto_select_always_allow": True,
+        }
         self.load_policies()
 
     def load_policies(self):
@@ -112,6 +127,15 @@ class PolicyEngine:
                 logger.warning(f"Could not write default policy file: {e}")
 
         self.enabled = bool(data.get("enabled", True))
+        
+        gaa = data.get("global_auto_allow") or {}
+        self.global_auto_allow = {
+            "enabled": bool(gaa.get("enabled", False)),
+            "mode": str(gaa.get("mode", "guarded")).lower(),
+            "notify_on_auto_allow": bool(gaa.get("notify_on_auto_allow", True)),
+            "auto_select_always_allow": bool(gaa.get("auto_select_always_allow", True)),
+        }
+
         raw_rules = data.get("rules", [])
         compiled_rules = []
         for r in raw_rules:
@@ -123,37 +147,97 @@ class PolicyEngine:
                 "notify": bool(r.get("notify", True)),
             })
         self.rules = compiled_rules
-        logger.info(f"Loaded {len(self.rules)} AutoPilot governance rules (Enabled: {self.enabled})")
+        logger.info(f"Loaded {len(self.rules)} AutoPilot governance rules (Enabled: {self.enabled}, Global Auto-Allow: {self.global_auto_allow['enabled']} [{self.global_auto_allow['mode']}])")
+
+    def load_rules(self):
+        """Alias for load_policies for backwards compatibility."""
+        self.load_policies()
+
+    def set_global_auto_allow(self, enabled: bool, mode: Optional[str] = None) -> Dict[str, Any]:
+        """Update Global Auto-Allow switch state and persist to policies.json."""
+        self.global_auto_allow["enabled"] = bool(enabled)
+        if mode:
+            valid_mode = mode.lower().strip()
+            if valid_mode in ["guarded", "all", "unrestricted", "safe"]:
+                self.global_auto_allow["mode"] = "all" if valid_mode in ["all", "unrestricted"] else "guarded"
+        self._persist_policies()
+        logger.info(f"Global Auto-Allow switch updated: enabled={self.global_auto_allow['enabled']}, mode={self.global_auto_allow['mode']}")
+        return self.get_global_auto_allow()
+
+    def get_global_auto_allow(self) -> Dict[str, Any]:
+        """Return a copy of the current Global Auto-Allow state dictionary."""
+        return dict(self.global_auto_allow)
+
+    def _persist_policies(self):
+        """Save in-memory policy and global_auto_allow state to JSON file."""
+        target_path = self.custom_path or self.policy_json_path
+        if not target_path or not target_path.endswith(".json"):
+            target_path = self.policy_json_path
+        try:
+            current_data = {}
+            if os.path.exists(target_path):
+                with open(target_path, "r", encoding="utf-8") as f:
+                    current_data = json.load(f)
+            current_data["enabled"] = self.enabled
+            current_data["global_auto_allow"] = self.global_auto_allow
+            with open(target_path, "w", encoding="utf-8") as f:
+                json.dump(current_data, f, indent=2)
+        except Exception as e:
+            logger.warning(f"Could not persist policies to {target_path}: {e}")
 
     def evaluate(self, event_details: Dict[str, Any]) -> Tuple[str, Optional[str], bool]:
         """
-        Evaluate an event against loaded policies with compound command protection.
+        Evaluate an event against loaded policies and Global Auto-Allow state.
         Returns (action, matched_rule_name, should_notify).
         Actions:
           - 'AUTO_ALLOW': Automatically approved by policy
-          - 'REQUIRE_APPROVAL': Standard manual Telegram confirmation required
+          - 'REQUIRE_APPROVAL': Standard manual confirmation required
           - 'BLOCK': Proactively denied by policy
         """
         if not self.enabled:
             return "REQUIRE_APPROVAL", None, True
 
         raw_cmd = (event_details.get("raw_cmd") or "").strip()
-        if not raw_cmd:
-            return "REQUIRE_APPROVAL", None, True
+        is_compound = any(op in raw_cmd for op in COMPOUND_SHELL_OPERATORS)
 
-        # Anti-Chaining Sentinel: If compound shell operators or subshells are present, require manual approval
-        if any(op in raw_cmd for op in COMPOUND_SHELL_OPERATORS):
+        # 1. Evaluate explicit whitelist rules first (with compound operator protection)
+        if raw_cmd and not is_compound:
+            for rule in self.rules:
+                for pattern in rule["patterns"]:
+                    if pattern.search(raw_cmd):
+                        action = rule["action"]
+                        rule_name = rule["name"]
+                        notify = rule["notify"]
+                        logger.info(f"Policy match: '{raw_cmd[:50]}' -> {action} via rule '{rule_name}'")
+                        return action, rule_name, notify
+
+        # 2. Evaluate Global Auto-Allow Switch
+        if self.global_auto_allow.get("enabled"):
+            mode = self.global_auto_allow.get("mode", "guarded")
+            notify = bool(self.global_auto_allow.get("notify_on_auto_allow", True))
+
+            if mode in ["all", "unrestricted"]:
+                logger.info(f"Global Auto-Allow (Unrestricted): Auto-approving '{raw_cmd[:50] or 'UI/File Action'}'")
+                return "AUTO_ALLOW", "Global Auto-Allow (Unrestricted)", notify
+
+            # Guarded Mode: evaluate risk
+            if raw_cmd:
+                risk_level, risk_reason = self.risk_engine.evaluate_command(raw_cmd)
+                if risk_level == RiskLevel.HIGH:
+                    logger.warning(f"High-Risk action detected in Guarded Auto-Allow mode: '{raw_cmd[:50]}' ({risk_reason}). Requiring manual Telegram approval.")
+                    return "REQUIRE_APPROVAL", f"High Risk: {risk_reason}", True
+                else:
+                    logger.info(f"Global Auto-Allow (Guarded): Auto-approving {risk_level.value} risk action '{raw_cmd[:50]}'")
+                    return "AUTO_ALLOW", f"Global Auto-Allow ({risk_level.value.title()} Risk)", notify
+            else:
+                # File review or UI prompt without shell command: safe in guarded mode
+                logger.info("Global Auto-Allow (Guarded): Auto-approving UI prompt / File Review")
+                return "AUTO_ALLOW", "Global Auto-Allow (File/UI Prompt)", notify
+
+        # Anti-Chaining Sentinel: Compound shell syntax defaults to manual approval
+        if is_compound:
             logger.warning(f"Compound shell syntax detected in '{raw_cmd[:50]}'. Forcing manual Telegram approval.")
             return "REQUIRE_APPROVAL", None, True
-
-        for rule in self.rules:
-            for pattern in rule["patterns"]:
-                if pattern.search(raw_cmd):
-                    action = rule["action"]
-                    rule_name = rule["name"]
-                    notify = rule["notify"]
-                    logger.info(f"Policy match: '{raw_cmd[:50]}' -> {action} via rule '{rule_name}'")
-                    return action, rule_name, notify
 
         return "REQUIRE_APPROVAL", None, True
 

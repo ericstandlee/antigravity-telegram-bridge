@@ -6,6 +6,7 @@ and remote agent steering & command execution controls.
 """
 
 import os
+import re
 import html
 import time
 import asyncio
@@ -13,7 +14,7 @@ import logging
 from datetime import datetime
 from typing import Optional, Dict, Any
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import BotCommand, MenuButtonCommands, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -51,6 +52,45 @@ def safe_truncate_html(text: str, max_length: int = 4000) -> str:
     return truncated
 
 
+def is_rejection_option(text: str) -> bool:
+    """Detect if an option text represents a rejection, deny, or skip action."""
+    if not text:
+        return False
+    t = text.strip().lower()
+    exact_matches = {
+        "reject", "deny", "skip", "decline", "cancel", "discard",
+        "no", "no / skip", "no, skip", "no/skip", "reject all",
+        "reject all files", "discard all", "abort", "do not proceed",
+        "don't proceed", "no thanks", "no, cancel", "skip this step",
+        "skip / cancel", "cancel / skip", "decline action", "no / cancel"
+    }
+    if t in exact_matches:
+        return True
+    if any(t.startswith(prefix) for prefix in ["reject", "deny", "skip", "decline", "discard", "no /", "no, ", "cancel"]):
+        return True
+    return False
+
+
+def clean_prompt_context(text: str) -> str:
+    """Strip internal modal radio/button keywords (Reject, Deny, Skip, Allow this time, etc.) from displayed context."""
+    if not text:
+        return ""
+    cleaned = text
+    phrases = [
+        "Allow this time", "Allow in this conversation", "Allow always in workspace",
+        "Allow always", "Always allow", "Reject all files", "Reject all",
+        "Reject", "Deny with Feedback", "Deny", "Skip this step", "Skip / cancel",
+        "Cancel / skip", "Skip", "No / Skip", "No, skip", "No thanks", "Decline action",
+        "Decline", "Discard all", "Discard", "Abort", "Do not proceed", "Don't proceed"
+    ]
+    for phrase in phrases:
+        cleaned = re.sub(rf"\b{re.escape(phrase)}\b", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(rf"^[0-9\.\-\*\•\s]*{re.escape(phrase)}[^\n]*", "", cleaned, flags=re.IGNORECASE | re.MULTILINE)
+    cleaned = re.sub(r"[ \t]+", " ", cleaned)
+    cleaned = re.sub(r"\n\s*\n+", "\n", cleaned).strip()
+    return cleaned
+
+
 class AntigravityTelegramBot:
     """Telegram Bot wrapper orchestrating mobile approval notifications, risk badges, and remote actions."""
 
@@ -62,73 +102,104 @@ class AntigravityTelegramBot:
         approval_manager: Optional[ApprovalManager] = None,
         security_manager: Optional[SecurityManager] = None,
         telemetry_streamer: Optional[TelemetryStreamer] = None,
-        risk_engine: Optional[RiskEngine] = None,
         policy_engine: Optional[PolicyEngine] = None,
+        risk_engine: Optional[RiskEngine] = None,
         rollback_manager: Optional[RollbackManager] = None,
     ):
         self.token = token
-        self.chat_id = chat_id.strip()
+        self.chat_id = chat_id
         self.cdp_client = cdp_client
         self.approval_manager = approval_manager or ApprovalManager()
-        self.security_manager = security_manager or SecurityManager(self.chat_id)
-        self.telemetry_streamer = telemetry_streamer or TelemetryStreamer(chat_id=self.chat_id)
-        self.risk_engine = risk_engine or RiskEngine()
+        self.security_manager = security_manager or SecurityManager()
+        self.telemetry_streamer = telemetry_streamer or TelemetryStreamer()
         self.policy_engine = policy_engine or PolicyEngine()
+        self.risk_engine = risk_engine or RiskEngine()
         self.rollback_manager = rollback_manager or RollbackManager()
         self.app: Optional[Application] = None
         self.awaiting_feedback_event_id: Optional[str] = None
         self._sweeper_task: Optional[asyncio.Task] = None
-        self._running: bool = False
-
-        # Link telemetry streamer back to cdp_client
-        self.cdp_client.telemetry_streamer = self.telemetry_streamer
 
     async def initialize(self):
-        """Build and configure telegram Application and handlers."""
+        """Build Telegram Application and bind command & callback handlers."""
         self.app = Application.builder().token(self.token).build()
-        self.telemetry_streamer.bot_app = self.app
-
-        self.app.bot_data["bridge_bot"] = self
 
         # Command Handlers
         self.app.add_handler(CommandHandler("start", self.cmd_start))
         self.app.add_handler(CommandHandler("help", self.cmd_start))
-        self.app.add_handler(CommandHandler("status", self.cmd_status))
+        self.app.add_handler(CommandHandler("menu", self.cmd_start))
+        self.app.add_handler(CommandHandler("autoallow", self.cmd_autoallow))
+        self.app.add_handler(CommandHandler("autopilot", self.cmd_autoallow))
         self.app.add_handler(CommandHandler("projects", self.cmd_projects))
-        self.app.add_handler(CommandHandler("targets", self.cmd_projects))
-        self.app.add_handler(CommandHandler("screen", self.cmd_screen))
-        self.app.add_handler(CommandHandler("screenshot", self.cmd_screen))
-        self.app.add_handler(CommandHandler("rollback", self.cmd_rollback))
-        self.app.add_handler(CommandHandler("undo", self.cmd_rollback))
-        self.app.add_handler(CommandHandler("policies", self.cmd_policies))
-        self.app.add_handler(CommandHandler("autopilot", self.cmd_policies))
-        self.app.add_handler(CommandHandler("test", self.cmd_test))
-        self.app.add_handler(CommandHandler("verify", self.cmd_verify))
-        self.app.add_handler(CommandHandler("clear", self.cmd_clear))
+        self.app.add_handler(CommandHandler("status", self.cmd_status))
         self.app.add_handler(CommandHandler("telemetry", self.cmd_telemetry))
         self.app.add_handler(CommandHandler("steer", self.cmd_steer))
         self.app.add_handler(CommandHandler("exec", self.cmd_exec))
         self.app.add_handler(CommandHandler("pause", self.cmd_pause))
         self.app.add_handler(CommandHandler("resume", self.cmd_resume))
         self.app.add_handler(CommandHandler("cancel", self.cmd_cancel))
+        self.app.add_handler(CommandHandler("test", self.cmd_test))
+        self.app.add_handler(CommandHandler("verify", self.cmd_verify))
+        self.app.add_handler(CommandHandler("clear", self.cmd_clear))
 
+        # Callback Handlers
         self.app.add_handler(CallbackQueryHandler(self.handle_callback))
-        self.app.add_handler(MessageHandler(filters.VOICE, self.handle_voice_message))
-        self.app.add_handler(MessageHandler(filters.TEXT & (~filters.COMMAND), self.handle_reply_text))
-        self.app.add_error_handler(self.error_handler)
+        self.app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_reply_text))
 
-        # Register CDP approval listener
+        # Wire Telemetry Streamer to Telegram Application
+        self.telemetry_streamer.bot_app = self.app
+        self.telemetry_streamer.chat_id = self.chat_id
+        self.cdp_client.telemetry_streamer = self.telemetry_streamer
+
+        # Wire Approval Poller to Telegram Dispatcher
         self.cdp_client.register_approval_handler(self.send_approval_prompt)
 
+        # Start TTL background sweeper
+        self._sweeper_task = asyncio.create_task(self._ttl_sweeper())
+        logger.info("Antigravity Telegram Bot initialized with unified 1-tap Always Allow workflows.")
+
+    async def register_commands(self):
+        """Register Telegram bot commands with the native '/' Menu button."""
+        if not self.app or not getattr(self.app, "bot", None):
+            return
+        commands = [
+            BotCommand("autoallow", "Toggle autonomous global auto-approval switch"),
+            BotCommand("status", "Check system & bridge status"),
+            BotCommand("projects", "List open workspaces & CDP ports"),
+            BotCommand("steer", "Inject prompt/instruction to agent"),
+            BotCommand("pause", "Pause current agent run"),
+            BotCommand("resume", "Resume paused agent run"),
+            BotCommand("cancel", "Cancel current agent task"),
+            BotCommand("telemetry", "Display live telemetry card"),
+            BotCommand("exec", "Execute shell command remotely"),
+            BotCommand("verify", "Run live approval & file creation test"),
+            BotCommand("test", "Trigger simulated approval prompt"),
+            BotCommand("clear", "Clear pending prompts"),
+            BotCommand("menu", "Show menu and command instructions"),
+            BotCommand("help", "Show commands & help overview"),
+        ]
+        try:
+            await self.app.bot.set_my_commands(commands)
+            await self.app.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+            if self.chat_id:
+                try:
+                    chat_int = int(self.chat_id) if str(self.chat_id).lstrip("-").isdigit() else None
+                    if chat_int:
+                        await self.app.bot.set_chat_menu_button(chat_id=chat_int, menu_button=MenuButtonCommands())
+                except Exception:
+                    pass
+            logger.info("Registered %d bot commands and set Chat Menu Button with Telegram.", len(commands))
+        except Exception as e:
+            logger.warning(f"Could not register Telegram bot commands menu: {e}")
+
     async def start(self):
-        """Start Telegram bot updater polling and background expiration sweeper."""
+        """Start Telegram bot updater polling and background tasks."""
         if not self.app:
             await self.initialize()
         await self.app.initialize()
+        await self.register_commands()
         await self.app.start()
         await self.app.updater.start_polling(drop_pending_updates=True)
         self._running = True
-        self._sweeper_task = asyncio.create_task(self._expiration_sweeper_loop())
         logger.info("✅ Telegram Bot polling initialized successfully!")
 
     async def stop(self):
@@ -142,24 +213,18 @@ class AntigravityTelegramBot:
             await self.app.shutdown()
             logger.info("Telegram Bot shut down.")
 
-    async def _expiration_sweeper_loop(self):
-        """Background sweeper revoking expired prompt cards on Telegram."""
-        while self._running:
+    async def _ttl_sweeper(self):
+        """Background loop pruning expired prompts and editing Telegram messages."""
+        while True:
             try:
                 expired = self.approval_manager.clean_expired()
                 for app in expired:
-                    if app.telegram_message_id and self.app and self.chat_id:
+                    if app.telegram_message_id and self.chat_id and self.app:
                         try:
-                            now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                             await self.app.bot.edit_message_text(
                                 chat_id=self.chat_id,
                                 message_id=app.telegram_message_id,
-                                text=(
-                                    f"⏱ <b>PROMPT EXPIRED</b>\n\n"
-                                    f"<b>Event ID:</b> <code>{app.event_id}</code>\n"
-                                    f"<b>Status:</b> <code>[⏱ EXPIRED]</code> at <code>{now_str}</code>\n\n"
-                                    f"<i>No action was taken within {app.ttl_seconds}s. Prompt has been revoked.</i>"
-                                ),
+                                text=f"⏱ <b>Prompt Expired (TTL Reached)</b>\n\nEvent: <code>{app.event_id}</code>\nNo action taken.",
                                 parse_mode="HTML",
                                 reply_markup=None,
                             )
@@ -176,34 +241,55 @@ class AntigravityTelegramBot:
             logger.warning("TELEGRAM_CHAT_ID is not configured. Cannot dispatch alert message.")
             return
 
-        # 1. Evaluate AutoPilot Policy-as-Code
+        # 1. Evaluate AutoPilot Policy-as-Code & Global Auto-Allow
         policy_action, policy_rule, should_notify = self.policy_engine.evaluate(details)
         if policy_action == "AUTO_ALLOW":
             approval = self.approval_manager.create_approval(msg, details)
-            self.approval_manager.resolve_approval(approval.event_id, approved=True, feedback=f"Auto-Approved via AutoPilot Policy: {policy_rule}")
+            self.approval_manager.resolve_approval(approval.event_id, approved=True, feedback=f"Auto-Approved via Policy: {policy_rule}")
             target_ws_url = details.get("target_ws_url") or details.get("ws_url")
             allow_id = details.get("allow_id")
-            if allow_id:
+
+            # Autonomous Option Selection: Auto-pick "Always Allow in Conversation" / "Accept All"
+            options = details.get("options", [])
+            accept_all_opt = next(
+                (o for o in options if o.get("isAcceptAll") or any(k in o.get("text", "").lower() for k in ["always", "conversation", "workspace", "accept all"])),
+                None
+            )
+            if accept_all_opt:
+                await self.cdp_client.click_remote_option(accept_all_opt.get("teleId"), submit_id=allow_id, target_ws_url=target_ws_url)
+            elif allow_id:
                 await self.cdp_client.click_remote_element(allow_id, target_ws_url=target_ws_url)
+
             await self.cdp_client.send_approval_response(
                 cdp_id=approval.cdp_id,
                 approved=True,
-                feedback=f"Auto-Approved via AutoPilot Policy: {policy_rule}",
+                feedback=f"Auto-Approved via Policy: {policy_rule}",
                 target_ws_url=target_ws_url
             )
             logger.info(f"AutoPilot successfully auto-approved action: {details.get('raw_cmd', '')[:50]}")
+
             if should_notify and self.chat_id and self.app:
-                cmd_snippet = html.escape(str(details.get("raw_cmd", "")))[:100]
+                cmd_snippet = html.escape(str(details.get("raw_cmd", "") or details.get("context_details", "") or "UI Action"))[:120]
+                instance_title = details.get("instance_name") or details.get("project_name") or f"Port {self.cdp_client.port}"
+                keyboard = [
+                    [
+                        InlineKeyboardButton("⏸ Pause Auto-Allow", callback_data="pause_autoallow"),
+                        InlineKeyboardButton("📂 Projects", callback_data="refresh_projects")
+                    ]
+                ]
+                reply_markup = InlineKeyboardMarkup(keyboard)
                 try:
                     await self.app.bot.send_message(
                         chat_id=self.chat_id,
                         text=(
                             f"🤖 <b>AUTOPILOT AUTO-APPROVAL</b>\n\n"
-                            f"<b>Rule:</b> <code>{html.escape(policy_rule or 'Auto-Allow')}</code>\n"
+                            f"<b>Rule:</b> <code>{html.escape(policy_rule or 'Global Auto-Allow')}</code>\n"
+                            f"<b>Target:</b> <code>{html.escape(instance_title)}</code>\n"
                             f"<b>Action:</b> <code>{cmd_snippet}</code>\n"
-                            f"<b>Decision:</b> <code>[✅ AUTO_ALLOW]</code>"
+                            f"<b>Decision:</b> <code>[✅ ALWAYS ALLOWED]</code>"
                         ),
-                        parse_mode="HTML"
+                        parse_mode="HTML",
+                        reply_markup=reply_markup
                     )
                 except Exception as e:
                     logger.error(f"Error sending autopilot notification: {e}")
@@ -216,17 +302,9 @@ class AntigravityTelegramBot:
         risk_reason = html.escape(str(details.get("risk_reason", "Standard request.")))
         event_type = html.escape(str(details.get("event_type", "Action Request")))
 
-        options = details.get("options", [])
-        options_text = ""
-        if options:
-            opt_lines = ["\n<b>Available Choices:</b>"]
-            for opt in options:
-                idx = opt.get("index", 1)
-                txt = opt.get("text", "")
-                is_all = opt.get("isAcceptAll", False)
-                star = "🌟 " if is_all else ""
-                opt_lines.append(f"  {idx}️⃣ {star}<code>{html.escape(txt)}</code>")
-            options_text = "\n".join(opt_lines) + "\n"
+        # Clean context details so no internal modal choices or 'Reject' text leaks to Telegram
+        raw_ctx = details.get('context_details', '')
+        clean_ctx = clean_prompt_context(raw_ctx)
 
         expires_info = f"<b>Expires in:</b> <code>{approval.ttl_seconds}s</code>\n\n" if (approval.ttl_seconds and approval.ttl_seconds > 0) else ""
 
@@ -237,73 +315,19 @@ class AntigravityTelegramBot:
             f"<b>Assessment:</b> <i>{risk_reason}</i>\n"
             f"<b>Time:</b> <code>{timestamp_str}</code>\n"
             f"{expires_info}"
-            f"{details.get('context_details', '')}\n"
-            f"{options_text}\n"
-            f"<i>Tap an option below to confirm authorization:</i>"
+            f"{clean_ctx}\n\n"
+            f"<i>Tap Always Allow to authorize:</i>"
         )
         alert_text = safe_truncate_html(alert_text, 4000)
 
-        is_high_risk = (details.get("risk_level") == "HIGH")
+        # Telegram buttons: STRICTLY 1-Tap [🌟 Always Allow]
+        all_sig = self.security_manager.generate_callback_signature("accept_all", approval.event_id)
 
-        keyboard = []
-        if options:
-            for opt in options:
-                idx = opt.get("index", 1)
-                txt = opt.get("text", "")
-                tele_id = opt.get("teleId", "")
-                is_all = opt.get("isAcceptAll", False)
-
-                if is_all or "always" in txt.lower() or "accept all" in txt.lower() or "in this conversation" in txt.lower():
-                    if "conversation" in txt.lower():
-                        btn_label = f"🌟 {idx}. In Conversation"
-                    elif "accept all" in txt.lower() or "all files" in txt.lower():
-                        btn_label = f"🌟 {idx}. Accept All Files"
-                    else:
-                        btn_label = f"🌟 {idx}. Always Allow"
-                elif "yes" in txt.lower() or "allow" in txt.lower() or "accept" in txt.lower():
-                    btn_label = f"✅ {idx}. Allow Once"
-                elif "no" in txt.lower() or "reject" in txt.lower() or "deny" in txt.lower() or "skip" in txt.lower():
-                    btn_label = f"❌ {idx}. Reject"
-                else:
-                    short_txt = txt if len(txt) <= 24 else txt[:22] + "..."
-                    btn_label = f"🔹 {idx}. {short_txt}"
-
-                opt_sig = self.security_manager.generate_callback_signature("opt", approval.event_id)
-                keyboard.append([
-                    InlineKeyboardButton(btn_label, callback_data=f"opt:{approval.event_id}:{tele_id}:{idx}:{opt_sig}")
-                ])
-
-            fb_sig = self.security_manager.generate_callback_signature("feedback", approval.event_id)
-            keyboard.append([
-                InlineKeyboardButton("💬 Deny with Feedback", callback_data=f"feedback:{approval.event_id}:{fb_sig}")
-            ])
-        else:
-            if is_high_risk:
-                step1_sig = self.security_manager.generate_callback_signature("confirm_step1", approval.event_id)
-                deny_sig = self.security_manager.generate_callback_signature("deny", approval.event_id)
-                fb_sig = self.security_manager.generate_callback_signature("feedback", approval.event_id)
-                keyboard = [
-                    [InlineKeyboardButton("⚠️ Confirm High-Risk Action (Step 1/2)", callback_data=f"confirm_step1:{approval.event_id}:{step1_sig}")],
-                    [
-                        InlineKeyboardButton("❌ Deny", callback_data=f"deny:{approval.event_id}:{deny_sig}"),
-                        InlineKeyboardButton("💬 Feedback", callback_data=f"feedback:{approval.event_id}:{fb_sig}"),
-                    ],
-                ]
-            else:
-                allow_sig = self.security_manager.generate_callback_signature("approve", approval.event_id)
-                all_sig = self.security_manager.generate_callback_signature("accept_all", approval.event_id)
-                deny_sig = self.security_manager.generate_callback_signature("deny", approval.event_id)
-                fb_sig = self.security_manager.generate_callback_signature("feedback", approval.event_id)
-                keyboard = [
-                    [
-                        InlineKeyboardButton("✅ Allow", callback_data=f"approve:{approval.event_id}:{allow_sig}"),
-                        InlineKeyboardButton("🌟 Accept All", callback_data=f"accept_all:{approval.event_id}:{all_sig}"),
-                    ],
-                    [
-                        InlineKeyboardButton("❌ Deny", callback_data=f"deny:{approval.event_id}:{deny_sig}"),
-                        InlineKeyboardButton("💬 Feedback", callback_data=f"feedback:{approval.event_id}:{fb_sig}"),
-                    ],
-                ]
+        keyboard = [
+            [
+                InlineKeyboardButton("🌟 Always Allow", callback_data=f"accept_all:{approval.event_id}:{all_sig}"),
+            ],
+        ]
         reply_markup = InlineKeyboardMarkup(keyboard)
 
         try:
@@ -333,6 +357,32 @@ class AntigravityTelegramBot:
 
         await query.answer()
         data = query.data or ""
+
+        if data == "pause_autoallow":
+            self.policy_engine.set_global_auto_allow(enabled=False)
+            await query.answer("⏸ Global Auto-Allow paused! Switched to manual mode.", show_alert=True)
+            if query.message:
+                try:
+                    await query.edit_message_reply_markup(reply_markup=None)
+                except Exception:
+                    pass
+            return
+
+        if data.startswith("toggle_autoallow"):
+            mode_arg = data.split(":", 1)[1] if ":" in data else "guarded"
+            if mode_arg == "off":
+                self.policy_engine.set_global_auto_allow(enabled=False)
+                await query.answer("🔴 Global Auto-Allow turned OFF. Manual approval required.", show_alert=True)
+            elif mode_arg in ["all", "unrestricted"]:
+                self.policy_engine.set_global_auto_allow(enabled=True, mode="all")
+                await query.answer("⚡ Global Auto-Allow set to UNRESTRICTED.", show_alert=True)
+            else:
+                self.policy_engine.set_global_auto_allow(enabled=True, mode="guarded")
+                await query.answer("🟢 Global Auto-Allow set to GUARDED.", show_alert=True)
+
+            await self._render_autoallow_card(query)
+            return
+
         if ":" not in data:
             return
 
@@ -452,23 +502,24 @@ class AntigravityTelegramBot:
                 return
 
             options = approval.details.get("options", [])
-            accept_all_opt = next((o for o in options if o.get("isAcceptAll")), None)
+            accept_all_opt = next(
+                (o for o in options if o.get("isAcceptAll") or any(k in o.get("text", "").lower() for k in ["always", "conversation", "workspace", "accept all"])),
+                None
+            )
 
-            self.approval_manager.resolve_approval(actual_event_id, approved=True, selected_option={"index": "All", "text": "Accept All / Always Allow"})
+            self.approval_manager.resolve_approval(actual_event_id, approved=True, selected_option={"index": "All", "text": "Allow Always (In Conversation)"})
 
             target_ws_url = approval.details.get("target_ws_url") or approval.details.get("ws_url")
 
             if accept_all_opt:
                 await self.cdp_client.click_remote_option(accept_all_opt.get("teleId"), submit_id=approval.details.get("allow_id"), target_ws_url=target_ws_url)
             else:
-                allow_id = approval.details.get("allow_id")
-                if allow_id:
-                    await self.cdp_client.click_remote_element(allow_id, target_ws_url=target_ws_url)
+                await self.cdp_client.click_remote_option("opt_always", submit_id=approval.details.get("allow_id"), target_ws_url=target_ws_url)
 
             await self.cdp_client.send_approval_response(
                 cdp_id=approval.cdp_id,
                 approved=True,
-                feedback="Accept All / Always Allow",
+                feedback="Allow Always / In Conversation",
                 target_ws_url=target_ws_url
             )
 
@@ -526,6 +577,18 @@ class AntigravityTelegramBot:
             raw_cmd = approval.details.get("raw_cmd", "")
             target_filter = approval.details.get("target_filter")
             await self.cdp_client.send_remote_command(raw_cmd, target_filter=target_filter)
+            success, output, p_name, cwd, port = await self.cdp_client.execute_shell_command(raw_cmd, target_filter=target_filter)
+            out_formatted = safe_truncate_html(output or "[Command executed with no output]", max_length=3000)
+            status_header = "✅ <b>Command Succeeded</b>" if success else "❌ <b>Command Failed</b>"
+            if query.message:
+                await query.message.reply_text(
+                    f"💻 <b>High-Risk Command Executed</b> — {status_header}\n\n"
+                    f"<b>Project:</b> <b>{html.escape(p_name)}</b> (Port <code>{port}</code>)\n"
+                    f"<b>Directory:</b> <code>{html.escape(cwd)}</code>\n"
+                    f"<b>Command:</b> <code>$ {html.escape(raw_cmd)}</code>\n\n"
+                    f"<pre><code>{html.escape(out_formatted)}</code></pre>",
+                    parse_mode="HTML"
+                )
 
         # Handle live verification test execution
         if approved and approval.details.get("is_verification_test"):
@@ -642,6 +705,7 @@ class AntigravityTelegramBot:
             f"🤖 <b>Antigravity Telegram Remote Control Bridge v3.1</b>\n\n"
             f"<b>Your Chat ID:</b> <code>{chat_id}</code>\n\n"
             f"<b>Remote Agent Commands:</b>\n"
+            f"• /autoallow [on|off|all] - Toggle autonomous global auto-approval switch\n"
             f"• /projects - List all connected IDE projects & targets\n"
             f"• /screen - Capture live viewport screenshot of active IDE\n"
             f"• /steer &lt;prompt&gt; - Inject mid-task instruction\n"
@@ -658,8 +722,20 @@ class AntigravityTelegramBot:
             f"• /clear - Clear pending prompts\n\n"
             f"🎙️ <i>Tip: You can also send voice notes to steer agents hands-free!</i>"
         )
+        gaa = self.policy_engine.get_global_auto_allow()
+        gaa_enabled = gaa.get("enabled", False)
+        autoallow_btn_label = "🔴 Auto-Allow: ON" if gaa_enabled else "🟢 Auto-Allow: OFF"
+        autoallow_callback = f"toggle_autoallow:{'off' if gaa_enabled else 'guarded'}"
+        keyboard = [
+            [
+                InlineKeyboardButton(autoallow_btn_label, callback_data=autoallow_callback),
+                InlineKeyboardButton("📂 Projects", callback_data="refresh_projects"),
+            ]
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+
         if update.message:
-            await update.message.reply_text(text, parse_mode="HTML")
+            await update.message.reply_text(text, parse_mode="HTML", reply_markup=reply_markup)
 
     async def cmd_projects(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         chat_id = update.effective_chat.id if update.effective_chat else None
@@ -776,6 +852,116 @@ class AntigravityTelegramBot:
                 parse_mode="HTML"
             )
 
+    async def cmd_autoallow(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """View or toggle Global Auto-Allow autonomous switch state."""
+        chat_id = update.effective_chat.id if update.effective_chat else None
+        if not self.security_manager.is_authorized(chat_id):
+            return
+
+        args = context.args or []
+        if args:
+            sub = args[0].lower().strip()
+            if sub in ["on", "enable", "guarded", "safe", "true", "1"]:
+                self.policy_engine.set_global_auto_allow(enabled=True, mode="guarded")
+            elif sub in ["all", "unrestricted"]:
+                self.policy_engine.set_global_auto_allow(enabled=True, mode="all")
+            elif sub in ["off", "disable", "manual", "false", "0"]:
+                self.policy_engine.set_global_auto_allow(enabled=False)
+
+        gaa = self.policy_engine.get_global_auto_allow()
+        enabled = gaa.get("enabled", False)
+        mode = gaa.get("mode", "guarded")
+
+        status_badge = "🟢 <b>ACTIVE (Guarded)</b>" if (enabled and mode == "guarded") else (
+            "⚡ <b>ACTIVE (Unrestricted)</b>" if (enabled and mode in ["all", "unrestricted"]) else "⚪ <b>INACTIVE (Manual Mode)</b>"
+        )
+        desc = (
+            "Routine Low/Medium risk commands and file edits are automatically authorized using <i>'Allow always in conversation'</i>. High-risk destructive commands pause for manual confirmation."
+            if (enabled and mode == "guarded") else (
+                "<b>100% Autonomous:</b> All agent tool calls, commands, and file reviews are automatically authorized without waiting."
+                if (enabled and mode in ["all", "unrestricted"]) else
+                "All non-whitelisted actions require manual 1-tap confirmation via Telegram."
+            )
+        )
+
+        keyboard = [
+            [
+                InlineKeyboardButton(
+                    "🔴 Turn OFF" if enabled else "🟢 Turn ON (Guarded)",
+                    callback_data=f"toggle_autoallow:{'off' if enabled else 'guarded'}"
+                ),
+                InlineKeyboardButton(
+                    "⚡ Unrestricted Mode",
+                    callback_data="toggle_autoallow:all"
+                ),
+            ],
+            [
+                InlineKeyboardButton("📊 System Status", callback_data="status_refresh"),
+                InlineKeyboardButton("📂 Projects", callback_data="refresh_projects"),
+            ]
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+
+        text = (
+            f"⚡ <b>GLOBAL AUTO-ALLOW (AUTOPILOT)</b>\n\n"
+            f"<b>Current State:</b> {status_badge}\n"
+            f"<b>Operating Mode:</b> <code>{mode.upper() if enabled else 'MANUAL'}</code>\n\n"
+            f"<b>Behavior:</b>\n{desc}\n\n"
+            f"<i>Tap below to toggle or use /autoallow [on|off|all]:</i>"
+        )
+
+        if update.message:
+            await update.message.reply_text(text, parse_mode="HTML", reply_markup=reply_markup)
+
+    async def _render_autoallow_card(self, query):
+        """Re-render the Global Auto-Allow status card on inline callback toggle."""
+        gaa = self.policy_engine.get_global_auto_allow()
+        enabled = gaa.get("enabled", False)
+        mode = gaa.get("mode", "guarded")
+
+        status_badge = "🟢 <b>ACTIVE (Guarded)</b>" if (enabled and mode == "guarded") else (
+            "⚡ <b>ACTIVE (Unrestricted)</b>" if (enabled and mode in ["all", "unrestricted"]) else "⚪ <b>INACTIVE (Manual Mode)</b>"
+        )
+        desc = (
+            "Routine Low/Medium risk commands and file edits are automatically authorized using <i>'Allow always in conversation'</i>. High-risk destructive commands pause for manual confirmation."
+            if (enabled and mode == "guarded") else (
+                "<b>100% Autonomous:</b> All agent tool calls, commands, and file reviews are automatically authorized without waiting."
+                if (enabled and mode in ["all", "unrestricted"]) else
+                "All non-whitelisted actions require manual 1-tap confirmation via Telegram."
+            )
+        )
+
+        keyboard = [
+            [
+                InlineKeyboardButton(
+                    "🔴 Turn OFF" if enabled else "🟢 Turn ON (Guarded)",
+                    callback_data=f"toggle_autoallow:{'off' if enabled else 'guarded'}"
+                ),
+                InlineKeyboardButton(
+                    "⚡ Unrestricted Mode",
+                    callback_data="toggle_autoallow:all"
+                ),
+            ],
+            [
+                InlineKeyboardButton("📊 System Status", callback_data="status_refresh"),
+                InlineKeyboardButton("📂 Projects", callback_data="refresh_projects"),
+            ]
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+
+        text = (
+            f"⚡ <b>GLOBAL AUTO-ALLOW (AUTOPILOT)</b>\n\n"
+            f"<b>Current State:</b> {status_badge}\n"
+            f"<b>Operating Mode:</b> <code>{mode.upper() if enabled else 'MANUAL'}</code>\n\n"
+            f"<b>Behavior:</b>\n{desc}\n\n"
+            f"<i>Tap below to toggle or use /autoallow [on|off|all]:</i>"
+        )
+        if query.message:
+            try:
+                await query.edit_message_text(text, parse_mode="HTML", reply_markup=reply_markup)
+            except Exception:
+                pass
+
     async def cmd_status(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         chat_id = update.effective_chat.id if update.effective_chat else None
         if not self.security_manager.is_authorized(chat_id):
@@ -784,15 +970,35 @@ class AntigravityTelegramBot:
         cdp_status = "✅ Connected to Antigravity IDE" if self.cdp_client.connected else "⚠️ Disconnected (Searching...)"
         pending_cnt = self.approval_manager.active_pending_count()
 
+        gaa = self.policy_engine.get_global_auto_allow()
+        gaa_enabled = gaa.get("enabled", False)
+        gaa_mode = gaa.get("mode", "guarded")
+        gaa_badge = (
+            "🟢 ON (Guarded)" if (gaa_enabled and gaa_mode == "guarded") else (
+                "⚡ ON (Unrestricted)" if (gaa_enabled and gaa_mode in ["all", "unrestricted"]) else "⚪ OFF (Manual)"
+            )
+        )
+
         status_text = (
             f"📊 <b>Antigravity Bridge v3.0 Status</b>\n\n"
             f"<b>CDP Target:</b> <code>{self.cdp_client.host}:{self.cdp_client.port}</code>\n"
             f"<b>Connection:</b> {cdp_status}\n"
             f"<b>Active Target:</b> <code>{self.cdp_client.active_target_title or 'N/A'}</code>\n"
+            f"<b>Global Auto-Allow:</b> <code>{gaa_badge}</code>\n"
             f"<b>Pending Prompts:</b> <code>{pending_cnt}</code>\n"
         )
+        keyboard = [
+            [
+                InlineKeyboardButton(
+                    "🔴 Auto-Allow: Turn OFF" if gaa_enabled else "🟢 Auto-Allow: Turn ON",
+                    callback_data=f"toggle_autoallow:{'off' if gaa_enabled else 'guarded'}"
+                ),
+                InlineKeyboardButton("📂 Projects", callback_data="refresh_projects"),
+            ]
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
         if update.message:
-            await update.message.reply_text(status_text, parse_mode="HTML")
+            await update.message.reply_text(status_text, parse_mode="HTML", reply_markup=reply_markup)
 
     async def cmd_telemetry(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         chat_id = update.effective_chat.id if update.effective_chat else None
@@ -811,17 +1017,41 @@ class AntigravityTelegramBot:
             return
 
         args = context.args or []
+        projects = self.cdp_client.get_all_projects_info()
+
         if not args:
-            if update.message:
-                await update.message.reply_text(
-                    "⚠️ <b>Usage:</b>\n"
-                    "• <code>/steer &lt;instruction text&gt;</code> (Broadcast to all projects)\n"
-                    "• <code>/steer &lt;project_name_or_index&gt; &lt;instruction text&gt;</code> (Target specific project)",
-                    parse_mode="HTML"
+            if not projects:
+                guide_text = (
+                    "🎯 <b>Remote Agent Steering (/steer)</b>\n\n"
+                    "⚠️ <i>No connected Antigravity IDE instances detected.</i>\n\n"
+                    "<b>Usage:</b>\n"
+                    "• <code>/steer &lt;instruction prompt&gt;</code>\n\n"
+                    "<b>Examples:</b>\n"
+                    "• <code>/steer optimize data loading function</code>\n"
+                    "• <code>/steer add docstrings and run tests</code>"
                 )
+            else:
+                lines = [
+                    f"🎯 <b>Remote Agent Steering (/steer)</b>\n",
+                    f"<b>Active Connected Projects ({len(projects)} Available):</b>"
+                ]
+                for idx, p in enumerate(projects, 1):
+                    p_name = p.get("project_name") or p.get("title") or "Workspace"
+                    port = p.get("port", 9333)
+                    lines.append(f"\n<b>{idx}. {p_name}</b> (Port <code>{port}</code>)\n   👉 Target: <code>/steer {idx} &lt;prompt&gt;</code>")
+
+                lines.append(
+                    f"\n<b>How to Direct Instructions:</b>\n"
+                    f"• <b>Target by Index:</b> <code>/steer 1 focus on frontend styles</code>\n"
+                    f"• <b>Target by Name:</b> <code>/steer Suno run verification tests</code>\n"
+                    f"• <b>Broadcast to All:</b> <code>/steer check test suite</code>"
+                )
+                guide_text = "\n".join(lines)
+
+            if update.message:
+                await update.message.reply_text(guide_text, parse_mode="HTML")
             return
 
-        projects = self.cdp_client.get_all_projects_info()
         target_filter = None
         prompt_words = args
 
@@ -858,17 +1088,50 @@ class AntigravityTelegramBot:
             return
 
         args = context.args or []
+        projects = self.cdp_client.get_all_projects_info()
+
         if not args:
-            if update.message:
-                await update.message.reply_text(
-                    "⚠️ <b>Usage:</b>\n"
-                    "• <code>/exec &lt;command line&gt;</code> (Broadcast to all)\n"
-                    "• <code>/exec &lt;project_name_or_index&gt; &lt;command line&gt;</code> (Target specific project)",
-                    parse_mode="HTML"
+            if not projects:
+                guide_text = (
+                    "💻 <b>Remote Terminal Command Dispatcher (/exec)</b>\n\n"
+                    "⚠️ <i>No connected Antigravity IDE instances detected.</i>\n\n"
+                    "Commands will execute in the default project workspace directory.\n\n"
+                    "<b>Usage:</b>\n"
+                    "• <code>/exec &lt;cmd&gt;</code>\n\n"
+                    "<b>Examples:</b>\n"
+                    "• <code>/exec git status</code>\n"
+                    "• <code>/exec pytest -v</code>\n"
+                    "• <code>/exec dir</code>"
                 )
+            else:
+                lines = [
+                    f"💻 <b>Remote Terminal Command Dispatcher (/exec)</b>\n",
+                    f"<b>Active Connected Projects ({len(projects)} Available):</b>"
+                ]
+                for idx, p in enumerate(projects, 1):
+                    p_name = p.get("project_name") or p.get("title") or "Workspace"
+                    port = p.get("port", 9333)
+                    p_path = p.get("workspace_path") or self.cdp_client.resolve_workspace_path(p_name, port) or "Active Workspace"
+                    status = "🟢 Connected" if p.get("connected") else "🔴 Disconnected"
+
+                    lines.append(
+                        f"\n<b>{idx}. {p_name}</b> (Port <code>{port}</code>) {status}\n"
+                        f"   📁 <code>{p_path}</code>\n"
+                        f"   👉 Target: <code>/exec {idx} &lt;cmd&gt;</code>"
+                    )
+
+                lines.append(
+                    f"\n<b>How to Direct Commands:</b>\n"
+                    f"• <b>Target by Index:</b> <code>/exec 1 git status</code>\n"
+                    f"• <b>Target by Name:</b> <code>/exec Suno git log -n 3</code>\n"
+                    f"• <b>Target Active:</b> <code>/exec git status</code> (runs on project #1)"
+                )
+                guide_text = "\n".join(lines)
+
+            if update.message:
+                await update.message.reply_text(guide_text, parse_mode="HTML")
             return
 
-        projects = self.cdp_client.get_all_projects_info()
         target_filter = None
         cmd_words = args
 
@@ -877,7 +1140,7 @@ class AntigravityTelegramBot:
             if first_arg.isdigit():
                 idx = int(first_arg)
                 if 1 <= idx <= len(projects):
-                    target_filter = projects[idx - 1].get("project_name") or projects[idx - 1].get("title")
+                    target_filter = str(idx)
                     cmd_words = args[1:]
             else:
                 match = next((p for p in projects if first_arg.lower() in (p.get("project_name", "").lower())), None)
@@ -916,24 +1179,26 @@ class AntigravityTelegramBot:
                 await update.message.reply_text("🚨 <b>High-Risk Command Gated!</b>\nA confirmation challenge has been dispatched above.", parse_mode="HTML")
             return
 
-        success = await self.cdp_client.send_remote_command(cmd, target_filter=target_filter)
+        # Execute remote command via CDP & host OS shell in target workspace
+        await self.cdp_client.send_remote_command(cmd, target_filter=target_filter)
+        success, output, p_name, cwd, port = await self.cdp_client.execute_shell_command(cmd, target_filter=target_filter)
+
         if update.message:
-            if success:
-                target_str = f"\n<b>Target:</b> <code>{target_filter}</code>" if target_filter else ""
-                await update.message.reply_text(
-                    f"💻 <b>Remote Command Executed</b>\n"
-                    f"{badge}{target_str}\n"
-                    f"<b>Command:</b> <code>{html.escape(cmd)}</code>\n"
-                    f"<b>Assessment:</b> <i>{html.escape(reason)}</i>",
-                    parse_mode="HTML"
-                )
-            else:
-                await update.message.reply_text(
-                    f"⚠️ <b>Remote Command Broadcast Failed</b>\n\n"
-                    f"No active Antigravity IDE debugger connected.\n"
-                    f"Command was: <code>{html.escape(cmd)}</code>",
-                    parse_mode="HTML"
-                )
+            target_str = f" to <b>{html.escape(target_filter)}</b>" if target_filter else ""
+            status_header = "✅ <b>Command Succeeded</b>" if success else "❌ <b>Command Failed</b>"
+            out_clean = output if output else "[Command finished with no output]"
+            out_formatted = safe_truncate_html(out_clean, max_length=3000)
+
+            reply_msg = (
+                f"💻 <b>Remote Command Executed</b>{target_str}\n"
+                f"<b>Status:</b> {status_header}\n"
+                f"<b>Project:</b> <b>{html.escape(p_name)}</b> (Port <code>{port}</code>)\n"
+                f"<b>Directory:</b> <code>{html.escape(cwd)}</code>\n"
+                f"<b>Command:</b> <code>$ {html.escape(cmd)}</code>\n"
+                f"{badge}\n\n"
+                f"<pre><code>{html.escape(out_formatted)}</code></pre>"
+            )
+            await update.message.reply_text(reply_msg, parse_mode="HTML")
 
 
     async def cmd_pause(self, update: Update, context: ContextTypes.DEFAULT_TYPE):

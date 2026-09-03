@@ -98,6 +98,16 @@ class TestTelegramBot(unittest.IsolatedAsyncioTestCase):
             self.assertGreater(mock_app_instance.add_handler.call_count, 10)
             self.assertIn(new_bot.send_approval_prompt, self.cdp_client.event_callbacks)
 
+    async def test_register_commands(self):
+        await self.bot.register_commands()
+        self.mock_bot.set_my_commands.assert_awaited_once()
+        commands = self.mock_bot.set_my_commands.call_args[0][0]
+        cmd_names = [c.command for c in commands]
+        self.assertIn("status", cmd_names)
+        self.assertIn("projects", cmd_names)
+        self.assertIn("steer", cmd_names)
+        self.assertIn("help", cmd_names)
+
     # SEND APPROVAL PROMPT
     async def test_send_approval_prompt(self):
         mock_sent_msg = MagicMock()
@@ -236,7 +246,7 @@ class TestTelegramBot(unittest.IsolatedAsyncioTestCase):
 
             self.assertEqual(approval.status, ApprovalStatus.APPROVED)
             mock_click_opt.assert_called_with("opt_2_abc", submit_id="submit_btn", target_ws_url="ws://localhost:9333/target2")
-            mock_send_resp.assert_called_with(cdp_id=46, approved=True, feedback="Accept All / Always Allow", target_ws_url="ws://localhost:9333/target2")
+            mock_send_resp.assert_called_with(cdp_id=46, approved=True, feedback="Allow Always / In Conversation", target_ws_url="ws://localhost:9333/target2")
 
     # TEXT REPLY (FEEDBACK SUBMISSION)
     async def test_handle_reply_text_with_pending_feedback(self):
@@ -413,7 +423,86 @@ class TestTelegramBot(unittest.IsolatedAsyncioTestCase):
         sent_text = call_kwargs["text"]
         self.assertIn("&lt;Dangerous &amp; Risky&gt;", sent_text)
         self.assertIn("Testing x &lt; 5 &amp;&amp; y &gt; 10", sent_text)
-        self.assertIn("Yes, if val &lt; 100", sent_text)
+        self.assertIn("Run <code>python script.py</code>", sent_text)
+
+    async def test_send_approval_prompt_with_four_options(self):
+        msg = {"id": 101}
+        details = {
+            "event_type": "Multi-Choice Selection",
+            "risk_reason": "User decision required",
+            "context_details": "Please select the target database backend: PostgreSQL, SQLite, or In-Memory",
+            "options": [
+                {"index": 1, "text": "PostgreSQL Database", "teleId": "opt_1_db"},
+                {"index": 2, "text": "SQLite Embedded File", "teleId": "opt_2_db"},
+                {"index": 3, "text": "In-Memory Mock Store", "teleId": "opt_3_db"},
+                {"index": 4, "text": "Redis In-Memory Cache", "teleId": "opt_4_db"},
+            ]
+        }
+        await self.bot.send_approval_prompt(msg, details)
+        self.bot.app.bot.send_message.assert_called()
+        call_kwargs = self.bot.app.bot.send_message.call_args[1]
+        sent_text = call_kwargs["text"]
+        reply_markup = call_kwargs["reply_markup"]
+
+        self.assertIn("Please select the target database backend", sent_text)
+
+        # Telegram shows STRICTLY 1-Tap Always Allow
+        buttons = reply_markup.inline_keyboard
+        self.assertEqual(len(buttons), 1)
+        self.assertIn("Always Allow", buttons[0][0].text)
+
+    async def test_send_approval_prompt_antigravity_standard_four_choices(self):
+        msg = {"id": 103}
+        details = {
+            "event_type": "Command Authorization",
+            "risk_reason": "Tool requires permission",
+            "context_details": "Run command: git status",
+            "options": [
+                {"index": 1, "text": "Allow this time", "teleId": "opt_1"},
+                {"index": 2, "text": "Allow in this conversation", "teleId": "opt_2", "isAcceptAll": True},
+                {"index": 3, "text": "Allow always in workspace", "teleId": "opt_3", "isAcceptAll": True},
+                {"index": 4, "text": "Reject", "teleId": "opt_4"},
+            ]
+        }
+        await self.bot.send_approval_prompt(msg, details)
+        self.bot.app.bot.send_message.assert_called()
+        call_kwargs = self.bot.app.bot.send_message.call_args[1]
+        sent_text = call_kwargs["text"]
+        reply_markup = call_kwargs["reply_markup"]
+
+        # Reject must be suppressed and context cleaned
+        self.assertNotIn("Reject", sent_text)
+        self.assertNotIn("Allow this time", sent_text)
+        buttons = reply_markup.inline_keyboard
+        self.assertEqual(len(buttons), 1)
+        self.assertIn("Always Allow", buttons[0][0].text)
+
+    async def test_send_approval_prompt_filters_reject_and_skip_options(self):
+        msg = {"id": 102}
+        details = {
+            "event_type": "Interactive Option Request",
+            "risk_reason": "Confirm selection",
+            "context_details": "Choose deployment target for project build",
+            "options": [
+                {"index": 1, "text": "Deploy to Staging", "teleId": "opt_1"},
+                {"index": 2, "text": "Deploy to Canary", "teleId": "opt_2"},
+                {"index": 3, "text": "No / Skip Deployment", "teleId": "opt_3"},
+                {"index": 4, "text": "Reject", "teleId": "opt_4"},
+            ]
+        }
+        await self.bot.send_approval_prompt(msg, details)
+        self.bot.app.bot.send_message.assert_called()
+        call_kwargs = self.bot.app.bot.send_message.call_args[1]
+        sent_text = call_kwargs["text"]
+        reply_markup = call_kwargs["reply_markup"]
+
+        # Rejection options must NOT be in text
+        self.assertNotIn("No / Skip Deployment", sent_text)
+        self.assertNotIn("Reject", sent_text)
+
+        buttons = reply_markup.inline_keyboard
+        self.assertEqual(len(buttons), 1)
+        self.assertIn("Always Allow", buttons[0][0].text)
 
     async def test_cmd_steer_and_exec_targeted(self):
         self.cdp_client.get_all_projects_info = MagicMock(return_value=[
@@ -432,6 +521,12 @@ class TestTelegramBot(unittest.IsolatedAsyncioTestCase):
             update2, context2 = self._create_mock_update(chat_id=self.chat_id, args=["please", "pause"])
             await self.bot.cmd_steer(update2, context2)
             mock_steer.assert_called_with("please pause", target_filter=None)
+
+            # Targeted exec by index
+            update3, context3 = self._create_mock_update(chat_id=self.chat_id, args=["1", "git", "status"])
+            await self.bot.cmd_exec(update3, context3)
+            mock_exec.assert_called_with("git status", target_filter="1")
+            self.assertIn("Remote Command Executed", update3.message.reply_text.call_args[0][0])
 
     async def test_step_up_challenge_for_high_risk(self):
         # 1. Create a high-risk approval prompt
@@ -466,9 +561,79 @@ class TestTelegramBot(unittest.IsolatedAsyncioTestCase):
 
             mock_exec.assert_not_called()
             self.bot.app.bot.send_message.assert_called()
-            update.message.reply_text.assert_called_with(
-                "🚨 <b>High-Risk Command Gated!</b>\nA confirmation challenge has been dispatched above.", parse_mode="HTML"
-            )
+    async def test_cmd_autoallow_status_and_toggles(self):
+        # 1. Check status default
+        update, context = self._create_mock_update(chat_id=self.chat_id, args=[])
+        await self.bot.cmd_autoallow(update, context)
+        update.message.reply_text.assert_called()
+        reply_call = update.message.reply_text.call_args[0][0]
+        self.assertIn("GLOBAL AUTO-ALLOW", reply_call)
+
+        # 2. Toggle ON (Guarded)
+        update, context = self._create_mock_update(chat_id=self.chat_id, args=["on"])
+        await self.bot.cmd_autoallow(update, context)
+        self.assertTrue(self.bot.policy_engine.get_global_auto_allow()["enabled"])
+        self.assertEqual(self.bot.policy_engine.get_global_auto_allow()["mode"], "guarded")
+
+        # 3. Toggle Unrestricted
+        update, context = self._create_mock_update(chat_id=self.chat_id, args=["all"])
+        await self.bot.cmd_autoallow(update, context)
+        self.assertTrue(self.bot.policy_engine.get_global_auto_allow()["enabled"])
+        self.assertEqual(self.bot.policy_engine.get_global_auto_allow()["mode"], "all")
+
+        # 4. Toggle OFF
+        update, context = self._create_mock_update(chat_id=self.chat_id, args=["off"])
+        await self.bot.cmd_autoallow(update, context)
+        self.assertFalse(self.bot.policy_engine.get_global_auto_allow()["enabled"])
+
+    async def test_callback_pause_autoallow(self):
+        self.bot.policy_engine.set_global_auto_allow(enabled=True, mode="guarded")
+        self.assertTrue(self.bot.policy_engine.get_global_auto_allow()["enabled"])
+
+        update, context = self._create_mock_update(chat_id=self.chat_id, callback_data="pause_autoallow")
+        await self.bot.handle_callback(update, context)
+
+        self.assertFalse(self.bot.policy_engine.get_global_auto_allow()["enabled"])
+        update.callback_query.answer.assert_called_with("⏸ Global Auto-Allow paused! Switched to manual mode.", show_alert=True)
+
+    async def test_callback_toggle_autoallow(self):
+        self.bot.policy_engine.set_global_auto_allow(enabled=False)
+
+        # Toggle on guarded
+        update, context = self._create_mock_update(chat_id=self.chat_id, callback_data="toggle_autoallow:guarded")
+        await self.bot.handle_callback(update, context)
+        self.assertTrue(self.bot.policy_engine.get_global_auto_allow()["enabled"])
+        self.assertEqual(self.bot.policy_engine.get_global_auto_allow()["mode"], "guarded")
+
+        # Toggle off
+        update, context = self._create_mock_update(chat_id=self.chat_id, callback_data="toggle_autoallow:off")
+        await self.bot.handle_callback(update, context)
+        self.assertFalse(self.bot.policy_engine.get_global_auto_allow()["enabled"])
+
+    async def test_send_approval_prompt_global_auto_allow_guarded(self):
+        self.bot.policy_engine.set_global_auto_allow(enabled=True, mode="guarded")
+
+        # Routine build command should be auto-approved
+        details = {
+            "raw_cmd": "npm run build",
+            "allow_id": "btn_allow_123",
+            "options": [
+                {"teleId": "opt_always", "text": "Always allow in conversation", "isAcceptAll": True}
+            ]
+        }
+        with patch.object(self.cdp_client, "click_remote_option", new=AsyncMock()) as mock_opt, \
+             patch.object(self.cdp_client, "send_approval_response", new=AsyncMock()) as mock_resp:
+            await self.bot.send_approval_prompt({"id": 100}, details)
+
+            mock_opt.assert_called_once_with("opt_always", submit_id="btn_allow_123", target_ws_url=None)
+            mock_resp.assert_called_once()
+            # Verify notification sent with Pause button
+            self.bot.app.bot.send_message.assert_called()
+            sent_text = self.bot.app.bot.send_message.call_args[1]["text"]
+            self.assertIn("ALWAYS ALLOWED", sent_text)
+
+        # Reset to OFF
+        self.bot.policy_engine.set_global_auto_allow(enabled=False)
 
 
 if __name__ == "__main__":

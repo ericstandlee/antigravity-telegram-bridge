@@ -7,9 +7,11 @@ Risk Engine evaluation, and bidirectional remote control.
 """
 
 import os
+import sys
 import json
 import asyncio
 import logging
+import subprocess
 from typing import Dict, Any, Optional, List, Callable, Awaitable, Set
 
 import aiohttp
@@ -221,7 +223,7 @@ class AntigravityCDPClient:
         return ports
 
     def resolve_workspace_path(self, project_name: str, port: int) -> str:
-        """Resolve workspace folder filesystem path from CDP registry or project title."""
+        """Resolve workspace folder filesystem path from CDP registry, port registry, or directory matching."""
         data = self._load_registry_data()
         projects = data.get("projects", {})
 
@@ -234,10 +236,37 @@ class AntigravityCDPClient:
                 if f_clean and (f_clean == p_clean or f_clean in p_clean or p_clean in f_clean):
                     return info.get("workspace_path", "")
 
-        # 2. Match by port
+        # 2. Match by port in CDP registry
         for path_key, info in projects.items():
             if info.get("port") == port:
                 return info.get("workspace_path", "")
+
+        # 3. Check central port_registry.json
+        port_reg_path = os.path.expanduser(r"~\.gemini\config\skills\port-registry\port_registry.json")
+        if os.path.exists(port_reg_path):
+            try:
+                with open(port_reg_path, "r", encoding="utf-8") as f:
+                    pdata = json.load(f)
+                for s in pdata.get("servers", []):
+                    if s.get("port") == port or (p_clean and p_clean in s.get("name", "").lower().replace(" ", "")):
+                        ppath = s.get("projectPath", "")
+                        if ppath and os.path.isdir(ppath):
+                            return ppath
+            except Exception:
+                pass
+
+        # 4. Check known scratch workspace directories
+        scratch_base = os.path.expanduser(r"~\.gemini\antigravity-ide\scratch")
+        if os.path.exists(scratch_base):
+            try:
+                for entry in os.listdir(scratch_base):
+                    full_p = os.path.join(scratch_base, entry)
+                    if os.path.isdir(full_p):
+                        e_clean = entry.lower().replace("_", "").replace("-", "").replace(" ", "")
+                        if p_clean and (e_clean == p_clean or e_clean in p_clean or p_clean in e_clean):
+                            return full_p
+            except Exception:
+                pass
 
         return ""
 
@@ -463,7 +492,6 @@ class AntigravityCDPClient:
             
             const findText = (el) => (el.innerText || el.textContent || '').trim();
             const all = getAllElements();
-            
             // 1. Check for Standard Interactive Submit Dialogs with Choice Labels
             const submitButtons = all.filter(b => {
                 const testId = b.getAttribute ? b.getAttribute('data-testid') : '';
@@ -471,7 +499,8 @@ class AntigravityCDPClient:
                 const txt = findText(b);
                 const tag = b.tagName;
                 const isBtn = tag === 'BUTTON' || b.getAttribute('role') === 'button' || (b.className || '').toString().includes('cursor-pointer');
-                return isBtn && (/^(submit|proceed|allow|approve|confirm)/i.test(txt) && !txt.includes('feedback'));
+                if (/^(reject|deny|skip|cancel|no|decline)/i.test(txt)) return false;
+                return isBtn && (/^(submit|proceed|allow|approve|confirm|yes|accept|continue|ok)/i.test(txt) && !txt.includes('feedback'));
             });
             const submitBtn = submitButtons.length ? submitButtons[submitButtons.length - 1] : null;
             
@@ -481,7 +510,8 @@ class AntigravityCDPClient:
                 const txt = findText(b);
                 const tag = b.tagName;
                 const isBtn = tag === 'BUTTON' || b.getAttribute('role') === 'button' || (b.className || '').toString().includes('cursor-pointer');
-                return isBtn && /^(skip|deny|reject|cancel|decline)$/i.test(txt);
+                if (/^(allow|proceed|approve|submit|confirm|yes|accept)/i.test(txt)) return false;
+                return isBtn && /^(skip|deny|reject|cancel|decline|no)$/i.test(txt);
             });
             const skipBtn = skipButtons.length ? skipButtons[skipButtons.length - 1] : null;
 
@@ -508,43 +538,66 @@ class AntigravityCDPClient:
                 allowEl = submitBtn;
                 denyEl = skipBtn;
                 
+                // Find prompt card / dialog container by stepping up until finding container with choices or modal root
                 let container = allowEl.parentElement;
                 while (container && container.parentElement && container.parentElement.tagName !== 'BODY') {
-                    const l = container.querySelectorAll('label, [role="radio"], [role="option"]');
-                    if (l.length >= 2) break;
+                    const foundChoices = container.querySelectorAll('label, [role="radio"], [role="checkbox"], [role="option"], input[type="radio"], input[type="checkbox"], [class*="choice"], [class*="option"]');
+                    if (foundChoices.length >= 2) break;
                     container = container.parentElement;
                 }
                 
                 const searchRoot = container || document;
-                const labelEls = Array.from(searchRoot.querySelectorAll('label, [role="radio"], [role="option"], .cursor-pointer')).filter(el => {
-                    const txt = findText(el);
-                    const hasChoiceIndicator = /^[1-9](\\s|\\n|$)/.test(txt) || /^(yes|no|allow|always)/i.test(txt);
-                    const notButton = el.tagName !== 'BUTTON' && !el.getAttribute('data-testid');
-                    const isSingleRow = el.querySelectorAll('label, [role="radio"]').length === 0;
-                    return hasChoiceIndicator && notButton && isSingleRow && txt.length > 1 && txt.length < 300;
-                });
-                
+                const candidateNodes = Array.from(searchRoot.querySelectorAll(
+                    'label, [role="radio"], [role="checkbox"], [role="option"], [role="listitem"], input[type="radio"], input[type="checkbox"], [class*="choice"], [class*="option"], [class*="radio"], [class*="checkbox"], .cursor-pointer'
+                ));
+
                 const seenTexts = new Set();
-                labelEls.forEach((el, idx) => {
-                    let rawTxt = findText(el);
-                    let cleanTxt = rawTxt.replace(/^[1-9]\\s*[\\n\\r]*\\s*/, '').trim();
-                    if (!cleanTxt) cleanTxt = rawTxt;
+                const choiceNodes = [];
+
+                for (const el of candidateNodes) {
+                    const tag = el.tagName;
+                    if (tag === 'BUTTON' || tag === 'INPUT') continue;
+                    if (el.getAttribute('data-testid')?.includes('button') || el.getAttribute('role') === 'button') continue;
                     
+                    const txt = findText(el);
+                    if (!txt || txt.length < 1 || txt.length > 400) continue;
+                    
+                    const txtLower = txt.toLowerCase();
+                    if (/^(submit|skip|cancel|proceed|allow|deny|close)$/i.test(txtLower)) continue;
+                    
+                    // Reject parent containers that enclose multiple sub-labels/radios to avoid duplicates
+                    const innerLabels = el.querySelectorAll('label, [role="radio"], [role="checkbox"], [role="option"]');
+                    if (innerLabels.length > 0) continue;
+
+                    let cleanTxt = txt.replace(/^(Option\\s*)?[0-9]+[\\.\\:\\)\\-]\\s*/i, '').replace(/^[\\•\\*\\-\\–]\\s*/, '').trim();
+                    if (!cleanTxt) cleanTxt = txt;
+
                     if (!seenTexts.has(cleanTxt)) {
                         seenTexts.add(cleanTxt);
-                        if (!el.dataset.teleId) {
-                            el.dataset.teleId = 'opt_' + (options.length + 1) + '_' + Math.random().toString(36).substr(2, 6);
-                        }
-                        options.push({
-                            index: options.length + 1,
-                            text: cleanTxt,
-                            teleId: el.dataset.teleId,
-                            isAcceptAll: /accept all|always allow|all files|in this conversation/i.test(cleanTxt)
-                        });
+                        choiceNodes.push({ el: el, text: cleanTxt });
                     }
+                }
+
+                choiceNodes.forEach((item, idx) => {
+                    const el = item.el;
+                    const cleanTxt = item.text;
+                    if (!el.dataset.teleId) {
+                        el.dataset.teleId = 'opt_' + (options.length + 1) + '_' + Math.random().toString(36).substr(2, 6);
+                    }
+                    options.push({
+                        index: options.length + 1,
+                        text: cleanTxt,
+                        teleId: el.dataset.teleId,
+                        isAcceptAll: /accept all|always allow|all files|in this conversation/i.test(cleanTxt)
+                    });
                 });
                 
-                contextText = container ? findText(container).slice(0, 600) : findText(document.body).slice(0, 600);
+                let rawCtx = container ? findText(container) : findText(document.body);
+                let cleanCtx = rawCtx
+                    .replace(/Allow this time|Allow in this conversation|Allow always in workspace|Allow always|Always allow|Reject all files|Reject all|Reject|Deny|Skip|Submit|Proceed/gi, '')
+                    .replace(/\\s+/g, ' ')
+                    .trim();
+                contextText = cleanCtx.slice(0, 500) || "Action Approval Required";
             } else if (acceptAllEl) {
                 isFileReview = true;
                 allowEl = acceptAllEl;
@@ -554,9 +607,6 @@ class AntigravityCDPClient:
                 options = [
                     { index: 1, text: "Accept All Files", teleId: allowEl.dataset.teleId, isAcceptAll: true }
                 ];
-                if (denyEl) {
-                    options.push({ index: 2, text: "Reject All", teleId: denyEl.dataset.teleId, isAcceptAll: false });
-                }
                 contextText = "Review and apply file modifications in workspace.";
             }
 
@@ -571,15 +621,17 @@ class AntigravityCDPClient:
                     denyId: denyEl ? denyEl.dataset.teleId : null,
                     options: options,
                     contextText: contextText,
-                    title: document.title || ''
+                    title: isFileReview ? "Workspace File Modifications Pending Review" : "Interactive Action Authorization",
+                    url: window.location.href,
+                    timestamp: new Date().toISOString()
                 };
             }
-            return { found: false, title: document.title || '' };
+            return { found: false };
         })()
         """
         while conn.connected and conn.ws:
             try:
-                msg_id = await self._send_command_ws(conn.ws, "Runtime.evaluate", {
+                await self._send_command_ws(conn.ws, "Runtime.evaluate", {
                     "expression": js_code,
                     "returnByValue": True
                 })
@@ -588,14 +640,9 @@ class AntigravityCDPClient:
                 await asyncio.sleep(3)
 
     async def click_remote_element(self, element_id: str, target_ws_url: Optional[str] = None) -> bool:
-        """Click an element in the DOM or Shadow DOM using full synthetic pointer/mouse dispatch on target instance."""
+        """Click a specific DOM button element by teleId or smart text match on target or all connected projects."""
         js_code = f"""
         (() => {{
-            const fastEl = document.querySelector('[data-tele-id="{element_id}"]');
-            if (fastEl) {{
-                fastEl.click();
-            }}
-
             function getAllElements(root = document) {{
                 let elements = Array.from(root.querySelectorAll('*'));
                 elements.forEach(el => {{
@@ -627,13 +674,6 @@ class AntigravityCDPClient:
                 try {{ el.dispatchEvent(new MouseEvent('mouseup', opts)); }} catch (e) {{}}
                 try {{ el.dispatchEvent(new MouseEvent('click', opts)); }} catch (e) {{}}
                 try {{ el.click(); }} catch (e) {{}}
-                
-                const input = el.querySelector('input') || (el.tagName === 'LABEL' ? el.querySelector('input') : null) || (el.closest('label') ? el.closest('label').querySelector('input') : null);
-                if (input) {{
-                    try {{ input.checked = true; }} catch (e) {{}}
-                    try {{ input.dispatchEvent(new Event('change', {{ bubbles: true }})); }} catch (e) {{}}
-                    try {{ input.dispatchEvent(new Event('input', {{ bubbles: true }})); }} catch (e) {{}}
-                }}
                 return true;
             }}
             
@@ -647,15 +687,17 @@ class AntigravityCDPClient:
             if (!el && "{element_id}".startsWith('allow')) {{
                 const acceptAllEls = all.filter(e => {{
                     const txt = findText(e).toLowerCase();
-                    return (txt === 'accept all' || txt === 'accept all files' || txt === 'review changes' || txt === 'review') && e.children.length === 0;
+                    if (/^(reject|deny|skip|cancel|no)/i.test(txt)) return false;
+                    return (txt === 'accept all' || txt === 'accept all files' || txt === 'review changes' || txt === 'review' || txt.includes('always') || txt.includes('conversation') || /^(allow|approve|proceed|yes)/i.test(txt));
                 }});
                 if (acceptAllEls.length) {{
-                    el = acceptAllEls[acceptAllEls.length - 1].closest('button, span, div') || acceptAllEls[acceptAllEls.length - 1];
+                    const sorted = acceptAllEls.sort((a, b) => findText(a).length - findText(b).length);
+                    el = sorted[0].closest('button, [role="button"], label, div') || sorted[0];
                 }}
                 if (!el) {{
                     const submitButtons = all.filter(e => {{
                         const testId = e.getAttribute ? e.getAttribute('data-testid') : '';
-                        return testId === 'interaction-continue-button';
+                        return testId === 'interaction-continue-button' || testId === 'proceed-button';
                     }});
                     if (submitButtons.length) el = submitButtons[submitButtons.length - 1];
                 }}
@@ -697,7 +739,7 @@ class AntigravityCDPClient:
         return True
 
     async def click_remote_option(self, option_id: str, submit_id: Optional[str] = None, target_ws_url: Optional[str] = None) -> bool:
-        """Click a specific multi-choice option (e.g. Accept All / Label), then click the active Submit button on specific target."""
+        """Click a specific multi-choice option (e.g. Always Allow / Option), then click Submit with state settlement."""
         js_code = f"""
         (() => {{
             function getAllElements(root = document) {{
@@ -744,63 +786,98 @@ class AntigravityCDPClient:
             const all = getAllElements();
             const findText = (el) => (el.innerText || el.textContent || '').trim();
             
-            // 1. Locate option element by teleId or last matching label
-            let optEl = all.find(e => (e.getAttribute && e.getAttribute('data-tele-id') === "{option_id}") || (e.dataset && e.dataset.teleId === "{option_id}"));
+            // 1. Locate option element by teleId or matching conversation/always text
+            let optEl = null;
+            if ("{option_id}" && "{option_id}" !== "opt_always") {{
+                optEl = all.find(e => (e.getAttribute && e.getAttribute('data-tele-id') === "{option_id}") || (e.dataset && e.dataset.teleId === "{option_id}"));
+            }}
             
-            if (!optEl && ("{option_id}".startsWith('opt_all') || "{option_id}".startsWith('allow') || "{submit_id}".startsWith('allow'))) {{
-                const acceptAllEls = all.filter(e => {{
+            // If option_id is opt_always or optEl not found, find the ALWAYS / CONVERSATION option
+            if (!optEl) {{
+                const candidateNodes = all.filter(e => {{
                     const txt = findText(e).toLowerCase();
-                    return (txt === 'accept all' || txt === 'accept all files' || txt === 'review changes' || txt === 'review') && e.children.length === 0;
+                    // Never match rejection keywords!
+                    if (/^(reject|deny|skip|cancel|no)/i.test(txt)) return false;
+                    return txt.includes('conversation') || txt.includes('always') || txt.includes('workspace') || txt === 'accept all' || txt === 'accept all files';
                 }});
-                if (acceptAllEls.length) optEl = acceptAllEls[acceptAllEls.length - 1].closest('button, span, div') || acceptAllEls[acceptAllEls.length - 1];
-            }}
-
-            if (!optEl && "{option_id}") {{
-                const parts = "{option_id}".split('_');
-                const optNum = parts.length > 1 ? parts[1] : "1";
-                const matchingLabels = all.filter(e => {{
-                    const txt = findText(e);
-                    return (e.tagName === 'LABEL' || e.getAttribute('role') === 'radio' || e.getAttribute('role') === 'option') && (txt.startsWith(optNum) || txt.includes(optNum));
-                }});
-                if (matchingLabels.length) optEl = matchingLabels[matchingLabels.length - 1];
-            }}
-            
-            if (optEl) {{
-                triggerFullClick(optEl);
-                const label = optEl.closest('label') || optEl;
-                triggerFullClick(label);
-                
-                const optText = findText(optEl).toLowerCase();
-                if (optText.includes('review') || optText.includes('accept all')) {{
-                    setTimeout(() => {{
-                        const freshAll = getAllElements();
-                        const freshAccept = freshAll.find(e => (findText(e).toLowerCase() === 'accept all' || findText(e).toLowerCase() === 'accept all files') && e.children.length === 0);
-                        if (freshAccept) triggerFullClick(freshAccept);
-                    }}, 150);
+                if (candidateNodes.length) {{
+                    const sorted = candidateNodes.sort((a, b) => findText(a).length - findText(b).length);
+                    const best = sorted[0];
+                    optEl = best.closest('label, [role="radio"], [role="option"], [role="listitem"], .monaco-list-row, button') || best;
                 }}
             }}
             
-            // 2. Locate active submit button
+            // If still no optEl, find any ALLOW option (first positive option)
+            if (!optEl) {{
+                const allowNodes = all.filter(e => {{
+                    const txt = findText(e).toLowerCase();
+                    if (/^(reject|deny|skip|cancel|no)/i.test(txt)) return false;
+                    return /^(allow|approve|proceed|yes|accept)/i.test(txt);
+                }});
+                if (allowNodes.length) {{
+                    const sorted = allowNodes.sort((a, b) => findText(a).length - findText(b).length);
+                    const best = sorted[0];
+                    optEl = best.closest('label, [role="radio"], [role="option"], [role="listitem"], .monaco-list-row, button') || best;
+                }}
+            }}
+            
+            if (optEl) {{
+                try {{ optEl.focus(); }} catch (e) {{}}
+                const radioInput = optEl.querySelector('input[type="radio"], input[type="checkbox"]') || 
+                                   (optEl.tagName === 'INPUT' ? optEl : null) ||
+                                   (optEl.closest('label') ? optEl.closest('label').querySelector('input') : null);
+                if (radioInput) {{
+                    try {{ radioInput.checked = true; }} catch (e) {{}}
+                    try {{ radioInput.dispatchEvent(new Event('change', {{ bubbles: true }})); }} catch (e) {{}}
+                    try {{ radioInput.dispatchEvent(new Event('input', {{ bubbles: true }})); }} catch (e) {{}}
+                }}
+                triggerFullClick(optEl);
+                const labelParent = optEl.closest('label, [role="radio"], [role="listitem"]');
+                if (labelParent && labelParent !== optEl) {{
+                    triggerFullClick(labelParent);
+                }}
+            }}
+            
+            // 2. Locate active submit button (must NOT be a choice option or reject button!)
             let submitEl = null;
             if ("{submit_id}") {{
-                submitEl = all.find(e => (e.getAttribute && e.getAttribute('data-tele-id') === "{submit_id}") || (e.dataset && e.dataset.teleId === "{submit_id}"));
+                const candidate = all.find(e => (e.getAttribute && e.getAttribute('data-tele-id') === "{submit_id}") || (e.dataset && e.dataset.teleId === "{submit_id}"));
+                if (candidate && candidate !== optEl) {{
+                    const txt = findText(candidate).toLowerCase();
+                    if (!/^(reject|deny|skip|cancel|no)/i.test(txt) && !txt.includes('conversation') && !txt.includes('always')) {{
+                        submitEl = candidate;
+                    }}
+                }}
             }}
+            
             if (!submitEl) {{
                 const submitButtons = all.filter(e => {{
+                    if (e === optEl) return false;
                     const testId = e.getAttribute ? e.getAttribute('data-testid') : '';
-                    const txt = findText(e);
-                    return testId === 'interaction-continue-button' || (/^(submit|proceed|allow|approve|confirm)/i.test(txt) && !txt.includes('feedback'));
+                    if (testId === 'interaction-continue-button' || testId === 'proceed-button') return true;
+                    const txt = findText(e).toLowerCase();
+                    const tag = e.tagName;
+                    const isBtn = tag === 'BUTTON' || e.getAttribute('role') === 'button';
+                    return isBtn && /^(submit|continue|confirm|ok|proceed)$/i.test(txt);
                 }});
                 submitEl = submitButtons.length ? submitButtons[submitButtons.length - 1] : null;
             }}
             
             if (submitEl) {{
-                triggerFullClick(submitEl);
-                setTimeout(() => triggerFullClick(submitEl), 80);
-                setTimeout(() => triggerFullClick(submitEl), 200);
+                setTimeout(() => {{
+                    triggerFullClick(submitEl);
+                }}, 60);
+                return true;
+            }} else if (optEl) {{
+                setTimeout(() => {{
+                    try {{
+                        const enterEvt = new KeyboardEvent('keydown', {{ key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }});
+                        optEl.dispatchEvent(enterEvt);
+                    }} catch (e) {{}}
+                }}, 60);
                 return true;
             }}
-            return !!optEl;
+            return false;
         }})()
         """
         if target_ws_url and target_ws_url in self.connections:
@@ -948,6 +1025,103 @@ class AntigravityCDPClient:
             asyncio.create_task(self.telemetry_streamer.update_live_message())
 
         return count > 0
+
+    async def execute_shell_command(
+        self,
+        command: str,
+        target_filter: Optional[str] = None,
+        timeout: float = 25.0
+    ) -> tuple[bool, str, str, str, int]:
+        """
+        Executes a shell command in the resolved working directory of the target project.
+        Returns: (success: bool, output: str, project_name: str, workspace_path: str, port: int)
+        """
+        clean_cmd = (command or "").strip()
+        if not clean_cmd:
+            return False, "Empty command string provided.", "N/A", "", 0
+
+        projects = self.get_all_projects_info()
+        p_name = ""
+        port = self.port
+        cwd = ""
+        filter_str = (target_filter or "").strip().lower()
+
+        # 1. Match by Index if numeric (1..N)
+        if filter_str and filter_str.isdigit():
+            idx = int(filter_str)
+            if 1 <= idx <= len(projects):
+                p_info = projects[idx - 1]
+                p_name = p_info.get("project_name") or p_info.get("title") or f"Workspace (Port {p_info.get('port')})"
+                port = p_info.get("port", self.port)
+                cwd = p_info.get("workspace_path") or self.resolve_workspace_path(p_name, port)
+
+        # 2. Match by Name or Port across projects
+        if not cwd and filter_str and filter_str != "all":
+            for p_info in projects:
+                pn = (p_info.get("project_name") or "").lower()
+                pt = (p_info.get("title") or "").lower()
+                ps = str(p_info.get("port", ""))
+                if filter_str in pn or filter_str in pt or filter_str == ps:
+                    p_name = p_info.get("project_name") or p_info.get("title") or f"Workspace (Port {p_info.get('port')})"
+                    port = p_info.get("port", self.port)
+                    cwd = p_info.get("workspace_path") or self.resolve_workspace_path(p_name, port)
+                    break
+
+        # 3. Default to first connected or primary instance
+        if not cwd and projects:
+            p_info = next((p for p in projects if p.get("connected")), projects[0])
+            p_name = p_info.get("project_name") or p_info.get("title") or f"Workspace (Port {p_info.get('port')})"
+            port = p_info.get("port", self.port)
+            cwd = p_info.get("workspace_path") or self.resolve_workspace_path(p_name, port)
+
+        if not p_name:
+            p_name = "Default Project"
+        if not cwd or not os.path.isdir(cwd):
+            cwd = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+        # Also dispatch to in-window JS if listening
+        try:
+            await self.send_remote_command(clean_cmd, target_filter=target_filter)
+        except Exception:
+            pass
+
+        # Execute host OS shell subprocess
+        env = os.environ.copy()
+        env["PAGER"] = "cat"
+        env["PYTHONUNBUFFERED"] = "1"
+
+        try:
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
+            
+            proc = await asyncio.create_subprocess_shell(
+                clean_cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                cwd=cwd,
+                env=env,
+                creationflags=creationflags
+            )
+
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            raw_output = stdout.decode("utf-8", errors="replace").strip() if stdout else ""
+            success = (proc.returncode == 0)
+
+            sanitized_output = self.redactor.sanitize(raw_output)
+            
+            if self.telemetry_streamer:
+                self.telemetry_streamer.add_thought_line(f"Exec: {clean_cmd[:40]} [{p_name}] -> rc={proc.returncode}")
+                asyncio.create_task(self.telemetry_streamer.update_live_message())
+
+            return success, sanitized_output, p_name, cwd, port
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            return False, f"⚠️ Command timed out after {timeout} seconds.", p_name, cwd, port
+        except Exception as e:
+            logger.error(f"Error executing remote command '{clean_cmd}': {e}")
+            return False, f"Execution error: {e}", p_name, cwd, port
 
     async def send_remote_command(self, command: str, target_filter: Optional[str] = None) -> bool:
         """Execute remote command across matching or all connected Antigravity IDE instances."""
@@ -1191,6 +1365,28 @@ class AntigravityCDPClient:
             res["allow_id"] = params.get("allow_id")
         if params.get("deny_id"):
             res["deny_id"] = params.get("deny_id")
-        if params.get("options"):
-            res["options"] = params.get("options")
+
+        # Multi-Choice Options Extractor (supports questions[], choices[], items[], options[])
+        options_raw = params.get("options")
+        if not options_raw and isinstance(params.get("questions"), list) and len(params.get("questions")) > 0:
+            options_raw = params.get("questions")[0].get("options")
+        if not options_raw and params.get("choices"):
+            options_raw = params.get("choices")
+        if not options_raw and params.get("items"):
+            options_raw = params.get("items")
+
+        if options_raw:
+            norm_opts = []
+            for i, opt in enumerate(options_raw):
+                if isinstance(opt, dict):
+                    txt = opt.get("text") or opt.get("label") or opt.get("value") or str(opt)
+                    t_id = opt.get("teleId") or f"opt_{i+1}"
+                    is_all = opt.get("isAcceptAll", bool("always" in txt.lower() or "all" in txt.lower()))
+                    norm_opts.append({"index": i + 1, "text": txt, "teleId": t_id, "isAcceptAll": is_all})
+                else:
+                    txt = str(opt).strip()
+                    is_all = bool("always" in txt.lower() or "all" in txt.lower())
+                    norm_opts.append({"index": i + 1, "text": txt, "teleId": f"opt_{i+1}", "isAcceptAll": is_all})
+            res["options"] = norm_opts
+
         return res

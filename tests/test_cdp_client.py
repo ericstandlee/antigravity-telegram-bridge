@@ -1,3 +1,4 @@
+import os
 import json
 import asyncio
 import unittest
@@ -127,6 +128,34 @@ class TestCDPClient(unittest.IsolatedAsyncioTestCase):
         details = self.client.parse_event_details(msg)
         self.assertIn("⚙️ Tool Call (Antigravity.custom_tool)", details["event_type"])
 
+    def test_parse_event_details_ask_question_four_options(self):
+        msg = {
+            "method": "Antigravity.ask_question",
+            "params": {
+                "questions": [
+                    {
+                        "question": "Which architecture pattern should we use?",
+                        "options": [
+                            "Microservices with Event Bus",
+                            "Modular Monolith",
+                            "Serverless Functions",
+                            "Skip / Ask later"
+                        ]
+                    }
+                ]
+            }
+        }
+        details = self.client.parse_event_details(msg)
+        self.assertIn("options", details)
+        options = details["options"]
+        self.assertEqual(len(options), 4)
+        self.assertEqual(options[0]["text"], "Microservices with Event Bus")
+        self.assertEqual(options[1]["text"], "Modular Monolith")
+        self.assertEqual(options[2]["text"], "Serverless Functions")
+        self.assertEqual(options[3]["text"], "Skip / Ask later")
+        self.assertEqual(options[0]["index"], 1)
+        self.assertEqual(options[3]["index"], 4)
+
     # REMOTE DISPATCH METHODS
     async def test_send_approval_response(self):
         mock_ws = AsyncMock()
@@ -204,7 +233,7 @@ class TestCDPClient(unittest.IsolatedAsyncioTestCase):
         success = await self.client.click_remote_element("allow_123456")
         self.assertTrue(success)
         sent_payload = json.loads(mock_ws.send.call_args[0][0])
-        self.assertIn('data-tele-id="allow_123456"', sent_payload["params"]["expression"])
+        self.assertIn('"allow_123456"', sent_payload["params"]["expression"])
 
     # RAW MESSAGE PROCESSING & TELEMETRY STREAMING
     async def test_process_raw_message_telemetry_and_callback(self):
@@ -378,6 +407,24 @@ class TestCDPClient(unittest.IsolatedAsyncioTestCase):
         ]
         for sample in valid_samples:
             self.assertTrue(is_meaningful_agent_thought(sample), f"Should have accepted: {sample}")
+
+    async def test_execute_shell_command(self):
+        # Test echo command execution in current workspace
+        success, output, p_name, cwd, port = await self.client.execute_shell_command("echo hello_antigravity")
+        self.assertTrue(success)
+        self.assertIn("hello_antigravity", output)
+        self.assertTrue(os.path.isdir(cwd))
+
+    async def test_execute_shell_command_empty(self):
+        success, output, p_name, cwd, port = await self.client.execute_shell_command("")
+        self.assertFalse(success)
+        self.assertIn("Empty command", output)
+
+    def test_resolve_workspace_path_fallbacks(self):
+        # Resolving path with port registry or directory lookup
+        path = self.client.resolve_workspace_path("antigravity-telegram-bridge", 8060)
+        if path:
+            self.assertTrue(os.path.exists(path))
 
 
 if __name__ == "__main__":

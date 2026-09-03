@@ -1,6 +1,12 @@
 {
-  "version": "1.0",
+  "version": "1.1",
   "enabled": true,
+  "global_auto_allow": {
+    "enabled": true,
+    "mode": "guarded",
+    "notify_on_auto_allow": true,
+    "auto_select_always_allow": true
+  },
   "rules": [
     {
       "name": "Safe Repository Status",
