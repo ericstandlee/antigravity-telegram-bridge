@@ -635,6 +635,39 @@ class TestTelegramBot(unittest.IsolatedAsyncioTestCase):
         # Reset to OFF
         self.bot.policy_engine.set_global_auto_allow(enabled=False)
 
+    async def test_send_approval_prompt_plan_and_learning_proposal_bypass(self):
+        # Even with global auto-allow enabled (unrestricted mode)
+        self.bot.policy_engine.set_global_auto_allow(enabled=True, mode="all")
+
+        # Learning proposal prompt MUST NOT be auto-allowed
+        details = {
+            "raw_cmd": "Comments on artifact URI: file:///path/to/learning_proposal.md\n\nThe user has approved this document.",
+            "title": "Learning Proposal Review",
+            "allow_id": "proceed_button_123",
+            "is_artifact_proposal": True,
+            "options": [
+                {"teleId": "opt_proceed", "text": "Proceed", "index": 1}
+            ]
+        }
+        with patch.object(self.cdp_client, "click_remote_option", new=AsyncMock()) as mock_opt, \
+             patch.object(self.cdp_client, "click_remote_element", new=AsyncMock()) as mock_elem, \
+             patch.object(self.cdp_client, "send_approval_response", new=AsyncMock()) as mock_resp:
+            await self.bot.send_approval_prompt({"id": 101}, details)
+
+            # Neither auto-click nor auto-response should have fired
+            mock_opt.assert_not_called()
+            mock_elem.assert_not_called()
+            mock_resp.assert_not_called()
+
+            # Manual confirmation prompt must be sent to Telegram with Mandatory Human Review badge
+            self.bot.app.bot.send_message.assert_called()
+            sent_text = self.bot.app.bot.send_message.call_args[1]["text"]
+            self.assertIn("MANDATORY HUMAN REVIEW", sent_text)
+            self.assertIn("Learning Proposal / Plan Review", sent_text)
+
+        # Reset to OFF
+        self.bot.policy_engine.set_global_auto_allow(enabled=False)
+
 
 if __name__ == "__main__":
     unittest.main()

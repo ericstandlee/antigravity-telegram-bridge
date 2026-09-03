@@ -5,7 +5,8 @@
     "enabled": true,
     "mode": "guarded",
     "notify_on_auto_allow": true,
-    "auto_select_always_allow": true
+    "auto_select_always_allow": true,
+    "auto_allow_plans_and_proposals": false
   },
   "rules": [
     {

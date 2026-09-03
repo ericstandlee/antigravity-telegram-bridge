@@ -24,6 +24,7 @@ DEFAULT_POLICY_JSON = {
         "mode": "guarded",
         "notify_on_auto_allow": True,
         "auto_select_always_allow": True,
+        "auto_allow_plans_and_proposals": False,
     },
     "rules": [
         {
@@ -84,47 +85,55 @@ class PolicyEngine:
         data = None
 
         # Check explicit custom path if provided
-        if self.custom_path and os.path.exists(self.custom_path):
-            try:
-                with open(self.custom_path, "r", encoding="utf-8") as f:
-                    content = f.read()
-                    if self.custom_path.endswith(".yaml") or self.custom_path.endswith(".yml"):
-                        try:
-                            import yaml
-                            data = yaml.safe_load(content)
-                        except ImportError:
-                            pass
-                    if data is None:
-                        data = json.loads(content)
-            except Exception as e:
-                logger.warning(f"Error loading custom policy {self.custom_path}: {e}")
+        if self.custom_path:
+            if os.path.exists(self.custom_path):
+                try:
+                    with open(self.custom_path, "r", encoding="utf-8") as f:
+                        content = f.read()
+                        if self.custom_path.endswith(".yaml") or self.custom_path.endswith(".yml"):
+                            try:
+                                import yaml
+                                data = yaml.safe_load(content)
+                            except ImportError:
+                                pass
+                        if data is None:
+                            data = json.loads(content)
+                except Exception as e:
+                    logger.warning(f"Error loading custom policy {self.custom_path}: {e}")
+            if data is None:
+                data = DEFAULT_POLICY_JSON
+                try:
+                    with open(self.custom_path, "w", encoding="utf-8") as f:
+                        json.dump(DEFAULT_POLICY_JSON, f, indent=2)
+                except Exception as e:
+                    logger.warning(f"Could not write default custom policy file: {e}")
+        else:
+            # Check YAML file if PyYAML is installed
+            if os.path.exists(self.policy_yaml_path):
+                try:
+                    import yaml
+                    with open(self.policy_yaml_path, "r", encoding="utf-8") as f:
+                        data = yaml.safe_load(f)
+                except Exception:
+                    pass
 
-        # Check YAML file if PyYAML is installed
-        if data is None and os.path.exists(self.policy_yaml_path):
-            try:
-                import yaml
-                with open(self.policy_yaml_path, "r", encoding="utf-8") as f:
-                    data = yaml.safe_load(f)
-            except Exception:
-                pass
+            # Check JSON file (built-in standard)
+            if data is None and os.path.exists(self.policy_json_path):
+                try:
+                    with open(self.policy_json_path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                except Exception as e:
+                    logger.warning(f"Error loading policies.json: {e}")
 
-        # Check JSON file (built-in standard)
-        if data is None and os.path.exists(self.policy_json_path):
-            try:
-                with open(self.policy_json_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-            except Exception as e:
-                logger.warning(f"Error loading policies.json: {e}")
-
-        # If no file exists, initialize default policies.json
-        if data is None:
-            data = DEFAULT_POLICY_JSON
-            try:
-                with open(self.policy_json_path, "w", encoding="utf-8") as f:
-                    json.dump(DEFAULT_POLICY_JSON, f, indent=2)
-                logger.info(f"Generated default AutoPilot policy file at {self.policy_json_path}")
-            except Exception as e:
-                logger.warning(f"Could not write default policy file: {e}")
+            # If no file exists, initialize default policies.json
+            if data is None:
+                data = DEFAULT_POLICY_JSON
+                try:
+                    with open(self.policy_json_path, "w", encoding="utf-8") as f:
+                        json.dump(DEFAULT_POLICY_JSON, f, indent=2)
+                    logger.info(f"Generated default AutoPilot policy file at {self.policy_json_path}")
+                except Exception as e:
+                    logger.warning(f"Could not write default policy file: {e}")
 
         self.enabled = bool(data.get("enabled", True))
         
@@ -134,6 +143,7 @@ class PolicyEngine:
             "mode": str(gaa.get("mode", "guarded")).lower(),
             "notify_on_auto_allow": bool(gaa.get("notify_on_auto_allow", True)),
             "auto_select_always_allow": bool(gaa.get("auto_select_always_allow", True)),
+            "auto_allow_plans_and_proposals": bool(gaa.get("auto_allow_plans_and_proposals", False)),
         }
 
         raw_rules = data.get("rules", [])
@@ -152,6 +162,35 @@ class PolicyEngine:
     def load_rules(self):
         """Alias for load_policies for backwards compatibility."""
         self.load_policies()
+
+    def _is_plan_or_proposal(self, event_details: Dict[str, Any]) -> bool:
+        """Detect whether an approval event represents an interactive plan, learning proposal, or artifact review."""
+        if event_details.get("is_artifact_proposal") or event_details.get("is_plan"):
+            return True
+
+        text_to_scan = " ".join([
+            str(event_details.get("raw_cmd", "")),
+            str(event_details.get("context_details", "")),
+            str(event_details.get("context_text", "")),
+            str(event_details.get("title", "")),
+            str(event_details.get("event_type", "")),
+        ]).lower()
+
+        proposal_markers = [
+            "learning_proposal",
+            "learning proposal",
+            "implementation_plan",
+            "implementation plan",
+            "proceed with plan",
+            "proceed-button",
+            "comments on artifact",
+            "approved this document",
+            "user has approved",
+            "requestfeedback",
+            "artifact review",
+            "proposal review",
+        ]
+        return any(marker in text_to_scan for marker in proposal_markers)
 
     def set_global_auto_allow(self, enabled: bool, mode: Optional[str] = None) -> Dict[str, Any]:
         """Update Global Auto-Allow switch state and persist to policies.json."""
@@ -197,6 +236,16 @@ class PolicyEngine:
         if not self.enabled:
             return "REQUIRE_APPROVAL", None, True
 
+        # CRITICAL SAFETY GUARD: Learning Proposals, Implementation Plans, and Artifact Reviews
+        # require deliberate human decision. Auto-Allow is strictly bypassed to protect the user.
+        if self._is_plan_or_proposal(event_details):
+            if not self.global_auto_allow.get("auto_allow_plans_and_proposals", False):
+                logger.warning(
+                    f"Plan / Learning Proposal detected ({str(event_details.get('raw_cmd', ''))[:60]}). "
+                    "Auto-Allow strictly BYPASSED to ensure human decision."
+                )
+                return "REQUIRE_APPROVAL", "Human Decision Required (Plan/Proposal)", True
+
         raw_cmd = (event_details.get("raw_cmd") or "").strip()
         is_compound = any(op in raw_cmd for op in COMPOUND_SHELL_OPERATORS)
 
@@ -220,7 +269,11 @@ class PolicyEngine:
                 logger.info(f"Global Auto-Allow (Unrestricted): Auto-approving '{raw_cmd[:50] or 'UI/File Action'}'")
                 return "AUTO_ALLOW", "Global Auto-Allow (Unrestricted)", notify
 
-            # Guarded Mode: evaluate risk
+            # Guarded Mode: evaluate risk & block compound shell commands
+            if is_compound:
+                logger.warning(f"Compound shell syntax detected in Guarded Auto-Allow mode: '{raw_cmd[:50]}'. Requiring manual Telegram approval.")
+                return "REQUIRE_APPROVAL", "Compound Shell Syntax Detected", True
+
             if raw_cmd:
                 risk_level, risk_reason = self.risk_engine.evaluate_command(raw_cmd)
                 if risk_level == RiskLevel.HIGH:

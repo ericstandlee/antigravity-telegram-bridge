@@ -9,6 +9,7 @@ and full bridge process management.
 
 import os
 import sys
+import re
 import json
 import time
 import socket
@@ -257,18 +258,120 @@ def scan_all_cdp_ports(start_port=9333, end_port=9360):
     return sorted(results, key=lambda x: x["port"])
 
 
+def is_trusted_origin(origin: Optional[str]) -> bool:
+    """Verify whether an Origin header belongs to local loopback (127.0.0.1 or localhost)."""
+    if not origin:
+        return True
+    try:
+        parsed = urllib.parse.urlparse(origin)
+        hostname = (parsed.hostname or "").lower()
+        return hostname in ["127.0.0.1", "localhost", "::1", "[::1]"]
+    except Exception:
+        return False
+
+
+def validate_policies_schema(payload: Any) -> tuple[bool, str]:
+    """Validate JSON payload schema for policy engine persistence."""
+    if not isinstance(payload, dict):
+        return False, "Payload must be a JSON object"
+
+    if "enabled" in payload and not isinstance(payload["enabled"], bool):
+        return False, "'enabled' property must be a boolean"
+
+    if "global_auto_allow" in payload:
+        gaa = payload["global_auto_allow"]
+        if not isinstance(gaa, dict):
+            return False, "'global_auto_allow' must be a JSON object"
+        if "enabled" in gaa and not isinstance(gaa["enabled"], bool):
+            return False, "'global_auto_allow.enabled' must be a boolean"
+        if "mode" in gaa and gaa["mode"] not in ["guarded", "unrestricted", "all"]:
+            return False, "'global_auto_allow.mode' must be 'guarded' or 'unrestricted'"
+
+    if "rules" in payload:
+        if not isinstance(payload["rules"], list):
+            return False, "'rules' property must be an array"
+        for idx, rule in enumerate(payload["rules"]):
+            if not isinstance(rule, dict):
+                return False, f"Rule at index {idx} must be an object"
+            if "name" in rule and not isinstance(rule["name"], str):
+                return False, f"Rule '{rule.get('name')}' must have a string name"
+            if "action" in rule and rule["action"] not in ["AUTO_ALLOW", "REQUIRE_APPROVAL", "DENY"]:
+                return False, f"Invalid action '{rule.get('action')}' in rule index {idx}"
+            if "patterns" in rule:
+                if not isinstance(rule["patterns"], list):
+                    return False, f"'patterns' in rule index {idx} must be an array"
+                for pat in rule["patterns"]:
+                    if not isinstance(pat, str) or not pat.strip():
+                        return False, f"Pattern in rule index {idx} must be a non-empty string"
+                    try:
+                        re.compile(pat)
+                    except re.error as err:
+                        return False, f"Invalid regex pattern '{pat}' in rule index {idx}: {err}"
+
+    return True, ""
+
+
 class PortalRequestHandler(BaseHTTPRequestHandler):
-    """HTTP Request Handler for the Antigravity Telegram Bridge Portal."""
+    """HTTP Request Handler for the Antigravity Telegram Bridge Portal with anti-CSRF and Host guards."""
 
     def log_message(self, format, *args):
         pass
 
+    def validate_host_header(self) -> bool:
+        """Protect against DNS Rebinding attacks by validating the HTTP Host header."""
+        host_header = self.headers.get("Host", "").strip().lower()
+        if not host_header:
+            return True
+        hostname = host_header.split(":")[0].strip()
+        if hostname not in ["127.0.0.1", "localhost", "::1", "[::1]"]:
+            logger.warning(f"Blocked request with suspicious Host header: {host_header}")
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b'{"error": "Invalid Host header (DNS Rebinding Protected)"}')
+            return False
+        return True
+
+    def validate_request_origin(self) -> bool:
+        """Protect against Cross-Origin Request Forgery (CSRF) by checking Origin and Referer."""
+        origin = self.headers.get("Origin")
+        if origin and not is_trusted_origin(origin):
+            logger.warning(f"Blocked unauthorized Cross-Origin request from Origin: {origin}")
+            self.send_response(403)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b'{"error": "Cross-Origin Request Forbidden"}')
+            return False
+
+        referer = self.headers.get("Referer")
+        if referer:
+            try:
+                parsed_ref = urllib.parse.urlparse(referer)
+                ref_host = (parsed_ref.hostname or "").lower()
+                if ref_host not in ["127.0.0.1", "localhost", "::1", "[::1]", ""]:
+                    logger.warning(f"Blocked unauthorized Cross-Origin request with foreign Referer: {referer}")
+                    self.send_response(403)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(b'{"error": "Cross-Origin Referer Forbidden"}')
+                    return False
+            except Exception:
+                pass
+
+        return True
+
     def send_cors_headers(self):
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS, PUT, DELETE")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        """Send restrictive CORS headers reflecting only trusted local loopback origins."""
+        origin = self.headers.get("Origin")
+        if origin and is_trusted_origin(origin):
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With")
+            self.send_header("Access-Control-Max-Age", "86400")
 
     def do_OPTIONS(self):
+        if not self.validate_host_header():
+            return
         self.send_response(204)
         self.send_cors_headers()
         self.end_headers()
@@ -287,7 +390,16 @@ class PortalRequestHandler(BaseHTTPRequestHandler):
             pass
 
     def send_file(self, file_path, content_type="text/html"):
-        if not os.path.exists(file_path):
+        # Canonical path traversal defense
+        real_file = os.path.realpath(file_path)
+        real_root = os.path.realpath(PROJECT_ROOT)
+        if not real_file.startswith(real_root):
+            self.send_response(403)
+            self.end_headers()
+            self.wfile.write(b"403 Forbidden: Path Traversal Denied")
+            return
+
+        if not os.path.exists(real_file):
             try:
                 self.send_response(404)
                 self.end_headers()
@@ -296,7 +408,7 @@ class PortalRequestHandler(BaseHTTPRequestHandler):
                 pass
             return
         
-        with open(file_path, "rb") as f:
+        with open(real_file, "rb") as f:
             content = f.read()
         
         try:
@@ -311,6 +423,8 @@ class PortalRequestHandler(BaseHTTPRequestHandler):
             pass
 
     def do_GET(self):
+        if not self.validate_host_header():
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
@@ -352,6 +466,11 @@ class PortalRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(b"Endpoint not found")
 
     def do_POST(self):
+        if not self.validate_host_header():
+            return
+        if not self.validate_request_origin():
+            return
+
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         
@@ -473,6 +592,11 @@ class PortalRequestHandler(BaseHTTPRequestHandler):
             self.send_json({"error": str(e)}, 500)
 
     def handle_api_policies_save(self, payload):
+        valid, err = validate_policies_schema(payload)
+        if not valid:
+            self.send_json({"success": False, "error": f"Schema Validation Failed: {err}"}, 400)
+            return
+
         policies_path = os.path.join(PROJECT_ROOT, "policies.json")
         try:
             with open(policies_path, "w", encoding="utf-8") as f:

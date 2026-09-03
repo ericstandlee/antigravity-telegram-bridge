@@ -494,6 +494,9 @@ class AntigravityCDPClient:
             const all = getAllElements();
             // 1. Check for Standard Interactive Submit Dialogs with Choice Labels
             const submitButtons = all.filter(b => {
+                if (b.dataset && b.dataset.teleClicked === 'true') return false;
+                if (b.getAttribute && b.getAttribute('data-tele-clicked') === 'true') return false;
+                if (b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
                 const testId = b.getAttribute ? b.getAttribute('data-testid') : '';
                 if (testId === 'interaction-continue-button' || testId === 'proceed-button') return true;
                 const txt = findText(b);
@@ -531,16 +534,27 @@ class AntigravityCDPClient:
             let allowEl = null;
             let denyEl = null;
             let isFileReview = false;
+            let isArtifactProposal = false;
             let options = [];
             let contextText = "";
 
             if (submitBtn) {
                 allowEl = submitBtn;
                 denyEl = skipBtn;
+
+                const btnTestId = submitBtn.getAttribute ? (submitBtn.getAttribute('data-testid') || '') : '';
+                const btnTxt = findText(submitBtn).toLowerCase();
+                if (btnTestId === 'proceed-button' || btnTxt === 'proceed' || btnTxt.includes('proceed with plan')) {
+                    isArtifactProposal = true;
+                }
                 
                 // Find prompt card / dialog container by stepping up until finding container with choices or modal root
                 let container = allowEl.parentElement;
                 while (container && container.parentElement && container.parentElement.tagName !== 'BODY') {
+                    const cInfo = (container.className || '') + ' ' + (container.getAttribute('data-testid') || '');
+                    if (/artifact|proposal|plan/i.test(cInfo)) {
+                        isArtifactProposal = true;
+                    }
                     const foundChoices = container.querySelectorAll('label, [role="radio"], [role="checkbox"], [role="option"], input[type="radio"], input[type="checkbox"], [class*="choice"], [class*="option"]');
                     if (foundChoices.length >= 2) break;
                     container = container.parentElement;
@@ -593,6 +607,9 @@ class AntigravityCDPClient:
                 });
                 
                 let rawCtx = container ? findText(container) : findText(document.body);
+                if (/learning_proposal|learning proposal|implementation_plan|implementation plan|comments on artifact/i.test(rawCtx)) {
+                    isArtifactProposal = true;
+                }
                 let cleanCtx = rawCtx
                     .replace(/Allow this time|Allow in this conversation|Allow always in workspace|Allow always|Always allow|Reject all files|Reject all|Reject|Deny|Skip|Submit|Proceed/gi, '')
                     .replace(/\\s+/g, ' ')
@@ -617,11 +634,12 @@ class AntigravityCDPClient:
                 return {
                     found: true,
                     isFileReview: isFileReview,
+                    isArtifactProposal: isArtifactProposal,
                     allowId: allowEl.dataset.teleId,
                     denyId: denyEl ? denyEl.dataset.teleId : null,
                     options: options,
                     contextText: contextText,
-                    title: isFileReview ? "Workspace File Modifications Pending Review" : "Interactive Action Authorization",
+                    title: isArtifactProposal ? "Plan / Learning Proposal Review (Proceed)" : (isFileReview ? "Workspace File Modifications Pending Review" : "Interactive Action Authorization"),
                     url: window.location.href,
                     timestamp: new Date().toISOString()
                 };
@@ -662,6 +680,16 @@ class AntigravityCDPClient:
             
             function triggerFullClick(el) {{
                 if (!el) return false;
+                try {{
+                    el.dataset.teleClicked = 'true';
+                    el.setAttribute('data-tele-clicked', 'true');
+                    const card = el.closest('[data-testid*="artifact"], [class*="artifact"], [class*="plan"], [class*="proposal"]');
+                    if (card) {{
+                        card.dataset.teleProcessed = 'true';
+                        card.setAttribute('data-tele-processed', 'true');
+                    }}
+                }} catch (e) {{}}
+
                 const rect = el.getBoundingClientRect();
                 const x = rect.left + (rect.width ? rect.width / 2 : 10);
                 const y = rect.top + (rect.height ? rect.height / 2 : 10);
@@ -761,6 +789,16 @@ class AntigravityCDPClient:
             
             function triggerFullClick(el) {{
                 if (!el) return false;
+                try {{
+                    el.dataset.teleClicked = 'true';
+                    el.setAttribute('data-tele-clicked', 'true');
+                    const card = el.closest('[data-testid*="artifact"], [class*="artifact"], [class*="plan"], [class*="proposal"]');
+                    if (card) {{
+                        card.dataset.teleProcessed = 'true';
+                        card.setAttribute('data-tele-processed', 'true');
+                    }}
+                }} catch (e) {{}}
+
                 const rect = el.getBoundingClientRect();
                 const x = rect.left + (rect.width ? rect.width / 2 : 10);
                 const y = rect.top + (rect.height ? rect.height / 2 : 10);
@@ -1200,8 +1238,9 @@ class AntigravityCDPClient:
                     if isinstance(val, dict):
                         if val.get("found"):
                             allow_id = val.get("allowId")
-                            prompt_fp = f"{val.get('title')}|{val.get('isFileReview')}|{len(val.get('options', []))}|{val.get('contextText', '')[:100]}"
-                            if prompt_fp != conn.active_prompt_fingerprint:
+                            is_artifact_proposal = val.get("isArtifactProposal", False)
+                            prompt_fp = f"{val.get('title')}|{val.get('isFileReview')}|{is_artifact_proposal}|{len(val.get('options', []))}|{val.get('contextText', '')[:100]}"
+                            if allow_id not in conn.notified_dom_ids and prompt_fp != conn.active_prompt_fingerprint:
                                 conn.active_prompt_fingerprint = prompt_fp
                                 if allow_id:
                                     conn.notified_dom_ids.add(allow_id)
@@ -1213,6 +1252,7 @@ class AntigravityCDPClient:
                                         "deny_id": val.get("denyId"),
                                         "options": val.get("options", []),
                                         "is_file_review": val.get("isFileReview", False),
+                                        "is_artifact_proposal": is_artifact_proposal,
                                         "context_text": val.get("contextText", ""),
                                         "title": val.get("title", ""),
                                     }
@@ -1222,6 +1262,7 @@ class AntigravityCDPClient:
                                 details["deny_id"] = val.get("denyId")
                                 details["options"] = val.get("options", [])
                                 details["is_file_review"] = val.get("isFileReview", False)
+                                details["is_artifact_proposal"] = is_artifact_proposal
 
                                 if self.telemetry_streamer:
                                     inst_tag = conn.project_name or "IDE"
@@ -1327,7 +1368,9 @@ class AntigravityCDPClient:
             context_details = f"{instance_badge}<b>File:</b> <code>{path_clean}</code>\n<b>Action:</b> {action}"
 
         elif "dom" in method.lower() or params.get("allow_id"):
-            if params.get("is_file_review") or "review" in str(params.get("title", "")).lower() or "file" in str(params.get("context_text", "")).lower():
+            if params.get("is_artifact_proposal") or "proposal" in str(params.get("title", "")).lower() or "plan" in str(params.get("title", "")).lower():
+                event_type = "📋 Learning Proposal / Plan Review"
+            elif params.get("is_file_review") or "review" in str(params.get("title", "")).lower() or "file" in str(params.get("context_text", "")).lower():
                 event_type = "📝 File Modification Review (Accept All)"
             else:
                 event_type = "🛡️ UI Action Approval"

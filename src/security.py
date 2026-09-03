@@ -29,10 +29,6 @@ class SecretRedactor:
         ("huggingface_token", re.compile(r"\bhf_[a-zA-Z0-9]{34,}\b")),
         # JWT Tokens
         ("jwt_token", re.compile(r"\beyJ[a-zA-Z0-9_\-]{10,}\.eyJ[a-zA-Z0-9_\-]{10,}\.[a-zA-Z0-9_\-]{10,}\b")),
-        # Generic API Keys / Tokens
-        ("generic_key", re.compile(r"(?:api[_-]?key|access[_-]?token|secret[_-]?key)\s*[:=]\s*['\"]?([a-zA-Z0-9_\-]{16,})['\"]?", re.IGNORECASE)),
-        # Bearer Tokens
-        ("bearer_token", re.compile(r"Bearer\s+([a-zA-Z0-9_\-\.=]{16,})", re.IGNORECASE)),
         # Private Keys & Certificates
         ("private_key", re.compile(r"-----BEGIN [A-Z0-9\s_-]+KEY-----[\s\S]*?-----END [A-Z0-9\s_-]+KEY-----", re.IGNORECASE)),
         # GCP Service Account Private Key JSON strings
@@ -51,6 +47,18 @@ class SecretRedactor:
         ("slack_token", re.compile(r"\bxox[baprs]-[0-9a-zA-Z]{10,48}\b")),
         # Stripe Secret Keys
         ("stripe_key", re.compile(r"\b(?:sk|rk)_(?:live|test)_[a-zA-Z0-9]{24,}\b")),
+        # Pinecone API Keys (pcsk_...)
+        ("pinecone_key", re.compile(r"\bpcsk_[a-zA-Z0-9_\-]{40,}\b")),
+        # Replicate API Tokens (r8_...)
+        ("replicate_token", re.compile(r"\br8_[a-zA-Z0-9]{32,}\b")),
+        # Perplexity API Keys (pplx-...)
+        ("perplexity_key", re.compile(r"\bpplx-[a-zA-Z0-9]{40,}\b")),
+        # Cohere API Keys
+        ("cohere_key", re.compile(r"\b(?:cohere_key|co_api_key)\s*[:=]\s*['\"]?([a-zA-Z0-9]{30,})['\"]?\b", re.IGNORECASE)),
+        # Generic API Keys / Tokens (Fallback)
+        ("generic_key", re.compile(r"(?:api[_-]?key|access[_-]?token|secret[_-]?key)\s*[:=]\s*['\"]?([a-zA-Z0-9_\-]{16,})['\"]?", re.IGNORECASE)),
+        # Bearer Tokens (Fallback)
+        ("bearer_token", re.compile(r"Bearer\s+([a-zA-Z0-9_\-\.=]{16,})", re.IGNORECASE)),
     ]
 
     def __init__(self, custom_patterns: Optional[List[tuple[str, Pattern]]] = None, enable_entropy_scan: bool = True):
@@ -116,8 +124,12 @@ class SecretRedactor:
 class SecurityManager:
     """Authorization manager enforcing Zero-Trust access and HMAC signature validation for Telegram interactions."""
 
-    def __init__(self, allowed_chat_id: Optional[str] = None):
+    def __init__(self, allowed_chat_id: Optional[str] = None, secret_key: Optional[str] = None):
         self.allowed_chat_id = str(allowed_chat_id).strip() if allowed_chat_id else ""
+        self.secret_key = str(secret_key).strip() if secret_key else ""
+        # Cryptographically hardened HMAC key derivation combining secret_key, chat_id, and salt
+        seed = f"{self.secret_key}:{self.allowed_chat_id}:antigravity_hmac_salt_v3".encode("utf-8")
+        self._hmac_key = hashlib.sha256(seed).digest()
 
     def is_authorized(self, chat_id: Optional[int | str]) -> bool:
         """Verify whether incoming request Chat ID is authorized (Fail-Closed Zero-Trust)."""
@@ -136,9 +148,8 @@ class SecurityManager:
 
     def generate_callback_signature(self, action: str, event_id: str) -> str:
         """Generate an HMAC-SHA256 signature for inline button callback data to prevent tampering/replay."""
-        key = (self.allowed_chat_id or "antigravity_bridge_salt").encode("utf-8")
         payload = f"{action}:{event_id}".encode("utf-8")
-        return hmac.new(key, payload, hashlib.sha256).hexdigest()[:8]
+        return hmac.new(self._hmac_key, payload, hashlib.sha256).hexdigest()[:8]
 
     def verify_callback_signature(self, action: str, event_id: str, signature: str) -> bool:
         """Verify HMAC-SHA256 signature on incoming inline callback data."""

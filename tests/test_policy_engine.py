@@ -102,8 +102,35 @@ class TestPolicyEngine(unittest.TestCase):
         self.engine.set_global_auto_allow(enabled=False)
         self.assertFalse(self.engine.get_global_auto_allow()["enabled"])
 
-        # Regular command now requires manual approval again
-        action, rule, notify = self.engine.evaluate({"raw_cmd": "npm run build"})
+    def test_plan_and_learning_proposal_bypass(self):
+        # Enable unrestricted auto-allow
+        self.engine.set_global_auto_allow(enabled=True, mode="all")
+
+        # Learning proposal event MUST bypass auto-allow
+        proposal_event = {
+            "raw_cmd": "Comments on artifact URI: file:///path/to/learning_proposal.md\n\nThe user has approved this document.",
+            "title": "Interactive Action Authorization",
+            "is_artifact_proposal": True,
+        }
+        action, rule, notify = self.engine.evaluate(proposal_event)
+        self.assertEqual(action, "REQUIRE_APPROVAL")
+        self.assertIn("Human Decision Required", rule)
+        self.assertTrue(notify)
+
+        # Implementation plan event MUST bypass auto-allow
+        plan_event = {
+            "raw_cmd": "Proceed with implementation_plan.md",
+            "title": "Plan / Learning Proposal Review (Proceed)",
+        }
+        action, rule, notify = self.engine.evaluate(plan_event)
+        self.assertEqual(action, "REQUIRE_APPROVAL")
+        self.assertIn("Human Decision Required", rule)
+
+        # UI action with artifact review text in context MUST bypass auto-allow
+        artifact_event = {
+            "context_details": "Comments on artifact URI: file:///.../proposal.md",
+        }
+        action, rule, notify = self.engine.evaluate(artifact_event)
         self.assertEqual(action, "REQUIRE_APPROVAL")
 
 

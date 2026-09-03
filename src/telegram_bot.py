@@ -9,6 +9,7 @@ import os
 import re
 import html
 import time
+import hashlib
 import asyncio
 import logging
 from datetime import datetime
@@ -110,7 +111,11 @@ class AntigravityTelegramBot:
         self.chat_id = chat_id
         self.cdp_client = cdp_client
         self.approval_manager = approval_manager or ApprovalManager()
-        self.security_manager = security_manager or SecurityManager()
+        self.security_manager = security_manager or SecurityManager(allowed_chat_id=chat_id, secret_key=token)
+        if security_manager and not security_manager.secret_key and token:
+            security_manager.secret_key = token
+            seed = f"{token}:{security_manager.allowed_chat_id}:antigravity_hmac_salt_v3".encode("utf-8")
+            security_manager._hmac_key = hashlib.sha256(seed).digest()
         self.telemetry_streamer = telemetry_streamer or TelemetryStreamer()
         self.policy_engine = policy_engine or PolicyEngine()
         self.risk_engine = risk_engine or RiskEngine()
@@ -243,6 +248,15 @@ class AntigravityTelegramBot:
 
         # 1. Evaluate AutoPilot Policy-as-Code & Global Auto-Allow
         policy_action, policy_rule, should_notify = self.policy_engine.evaluate(details)
+
+        # CRITICAL SAFETY OVERRIDE: Learning Proposals and Plans NEVER auto-approve
+        is_plan_or_proposal = bool(
+            details.get("is_artifact_proposal")
+            or self.policy_engine._is_plan_or_proposal(details)
+        )
+        if is_plan_or_proposal:
+            policy_action = "REQUIRE_APPROVAL"
+
         if policy_action == "AUTO_ALLOW":
             approval = self.approval_manager.create_approval(msg, details)
             self.approval_manager.resolve_approval(approval.event_id, approved=True, feedback=f"Auto-Approved via Policy: {policy_rule}")
@@ -293,14 +307,20 @@ class AntigravityTelegramBot:
                     )
                 except Exception as e:
                     logger.error(f"Error sending autopilot notification: {e}")
+                return
             return
 
         approval = self.approval_manager.create_approval(msg, details)
         timestamp_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-        risk_badge = details.get("risk_badge", "🟢 <b>LOW RISK ACTION</b>")
-        risk_reason = html.escape(str(details.get("risk_reason", "Standard request.")))
-        event_type = html.escape(str(details.get("event_type", "Action Request")))
+        if is_plan_or_proposal:
+            risk_badge = "📋 <b>MANDATORY HUMAN REVIEW</b>"
+            risk_reason = "Learning proposal or plan requires explicit human confirmation. Auto-Allow safely bypassed."
+            event_type = "📋 Learning Proposal / Plan Review"
+        else:
+            risk_badge = details.get("risk_badge", "🟢 <b>LOW RISK ACTION</b>")
+            risk_reason = html.escape(str(details.get("risk_reason", "Standard request.")))
+            event_type = html.escape(str(details.get("event_type", "Action Request")))
 
         # Clean context details so no internal modal choices or 'Reject' text leaks to Telegram
         raw_ctx = details.get('context_details', '')
@@ -659,8 +679,8 @@ class AntigravityTelegramBot:
 
                 await update.message.reply_text(
                     f"❌ <b>Denied with User Feedback</b>\n\n"
-                    f"<b>Event ID:</b> <code>{event_id}</code>\n"
-                    f"<b>Feedback Sent:</b> <code>{feedback_text}</code>",
+                    f"<b>Event ID:</b> <code>{html.escape(event_id)}</code>\n"
+                    f"<b>Feedback Sent:</b> <code>{html.escape(feedback_text)}</code>",
                     parse_mode="HTML"
                 )
                 self.telemetry_streamer.set_agent_state("🟢 Active")
@@ -679,8 +699,10 @@ class AntigravityTelegramBot:
         filtered_lines = [l for l in lines if "Tap an option below" not in l]
         cleaned_orig = "\n".join(filtered_lines)
 
-        feedback_info = f"\n<b>User Feedback:</b> <code>{approval.feedback}</code>" if approval.feedback else ""
-        option_info = f"\n<b>Selected Option:</b> <code>{approval.selected_option.get('text', '')}</code>" if approval.selected_option else ""
+        escaped_feedback = html.escape(approval.feedback) if approval.feedback else ""
+        escaped_opt = html.escape(approval.selected_option.get('text', '')) if approval.selected_option else ""
+        feedback_info = f"\n<b>User Feedback:</b> <code>{escaped_feedback}</code>" if escaped_feedback else ""
+        option_info = f"\n<b>Selected Option:</b> <code>{escaped_opt}</code>" if escaped_opt else ""
 
         new_text = (
             f"<b>{header}</b>\n\n"
